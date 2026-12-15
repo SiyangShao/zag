@@ -21,7 +21,7 @@ enum Cmd {
     /// Create a worktree, open it in a new tab and start an agent there with a prompt.
     New {
         name: String,
-        #[arg(long, value_parser = ["claude", "codex", "agy"])]
+        #[arg(long, value_parser = ["claude", "agy"])]
         agent: String,
         /// Branch point for the worktree.
         #[arg(long, default_value = "HEAD")]
@@ -74,7 +74,7 @@ enum HooksCmd {
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
-    /// Print the hook snippet for codex or agy (their hook files are global).
+    /// Print the hook snippet for agy (its hook file is global).
     Print { agent: String },
 }
 
@@ -208,7 +208,6 @@ fn new(store: &Store, session: &str, me: &str, name: &str, agent: &str, base: &s
     );
     let cmd: Vec<String> = match agent {
         "claude" => vec!["claude".into(), full],
-        "codex" => vec!["codex".into(), full],
         "agy" => vec!["agy".into(), "-i".into(), full],
         _ => unreachable!(),
     };

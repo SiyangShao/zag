@@ -49,8 +49,7 @@
 | agent | 继续本轮？ | 看到消息正文？ | 结果 |
 |---|---|---|---|
 | claude | ✅ | ✅（界面显示为"Stop hook reported a problem"，但内容完整、继续本轮） | ✅ |
-| codex | | | 未测（需全局 hook） |
-| agy | | | 未测（需全局 hook） |
+| agy | ✅ | ✅（同时送达 2 封，逐条处理） | ✅ |
 
 ## 5. 竞态
 
@@ -59,6 +58,10 @@ worker 即将结束一轮时连续 `zag send` 几次。期望：每封恰好被�
 结果：
 
 ## 发现的问题（已修）
+
+- **agy 沙箱**：auto 模式下 agy 的 shell 沙箱把 `~/.local/state` 挂成只读，`zag send` 第一次必然失败（Read-only file system），
+  agy 随后申请沙箱外执行，批准后成功。**未修**：需要在 agy 里对 `zag` 选"总是允许并写入 settings.json"，或换个沙箱可写的状态目录。
+- Codex 支持已移除（无订阅）。
 
 - zellij server 的 PATH 只有 `~/.local/bin:/usr/local/bin:/usr/bin`，新 tab 里的 agent 找不到 `zag` 和 `zellij`。
   修复：注入文本用 zag 绝对路径；`zag new` 用 `env PATH=<派发方 PATH>` 启动 agent。

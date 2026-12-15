@@ -51,7 +51,7 @@ fn stop_inner(store: &Store, me: &str, agent: &str) -> Result<()> {
         store.update(m)?;
     }
     reason.push_str(&format!("请处理以上消息。回复用 `{} send --to <发件人> \"...\"`。", crate::zag_bin()));
-    // Same shape for every agent on purpose: whether codex / agy honor it is what we are testing.
+    // Same shape for every agent on purpose: whether agy honors it is what we are testing.
     println!("{}", json!({ "decision": "block", "reason": reason }));
     Ok(())
 }
@@ -90,15 +90,10 @@ pub fn install_claude(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Codex and agy only read hooks from global files; print the snippet instead of editing them.
+/// agy only reads hooks from a global file; print the snippet instead of editing them.
 pub fn print(agent: &str) -> Result<()> {
     let cmd = hook_command(agent)?;
     match agent {
-        "codex" => {
-            println!("# merge into ~/.codex/hooks.json (codex will ask you to review/trust it on next start)");
-            let v = json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": cmd, "timeout": 10 }] }] } });
-            println!("{}", serde_json::to_string_pretty(&v)?);
-        }
         "agy" => {
             println!("# merge into ~/.gemini/config/hooks.json");
             let v = json!({ "zag": { "Stop": [{ "type": "command", "command": cmd, "timeout": 10 }] } });
