@@ -35,8 +35,9 @@ You only talk to the boss. If you care how each agent works, open your own zelli
 - **stuck workers:** if a worker is blocked on a confirmation prompt, errors or exits, the
   plugin tells the boss.
 - **boss → worker:** `zag send`; the plugin types it in once the worker is idle.
-- **review & merge:** the boss runs `zag diff`, then `zag merge` (applies the change to your
-  checkout, uncommitted) and `zag rm` (closes the worker, deletes its worktree and branch).
+- **review & merge:** the boss runs `zag diff`, then `zag merge` (3-way-applies the change to your
+  checkout, uncommitted, alongside your own uncommitted work; your index is left alone, and on a
+  conflict nothing is changed) and `zag rm` (closes the worker, deletes its worktree and branch).
 
 ## Install
 

@@ -112,9 +112,11 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
 
     let zag = zag_bin();
     let branch = format!("zag/{}", a.name);
+    // The plugin labels messages with the sender's first alias, else its pane key; match that.
+    let boss = a.boss.as_deref().map(|b| store.alias_of(b).unwrap_or_else(|| b.to_string())).unwrap_or_else(|| "boss".into());
     let mut cmd = match (a.agent.as_str(), a.role.as_str()) {
         ("claude", role) => {
-            let rules = if role == "boss" { prompts::boss(&zag) } else { prompts::worker(&a.name, &cwd, &branch) };
+            let rules = if role == "boss" { prompts::boss(&zag) } else { prompts::worker(&a.name, &boss, &cwd, &branch) };
             let mut c = Command::new("claude");
             c.arg("--append-system-prompt").arg(rules);
             c.arg("-n").arg(&a.name);
@@ -126,7 +128,7 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
         }
         ("agy", "worker") => {
             // agy has no system-prompt flag: the rules ride along in the first prompt.
-            let rules = prompts::worker(&a.name, &cwd, &branch);
+            let rules = prompts::worker(&a.name, &boss, &cwd, &branch);
             let prompt = format!("{}\n\n---\n{rules}", a.prompt.as_deref().unwrap_or(""));
             // Trust is exact-path in agy; grant it for this session only, nothing is saved.
             let settings = serde_json::json!({ "trustedWorkspaces": [cwd] }).to_string();
@@ -190,11 +192,19 @@ fn worker(store: &Store, name: &str) -> Result<(String, crate::store::PaneRecord
     Ok((key, rec, wt, repo, base))
 }
 
+/// `git diff` flags for a patch that `git apply` takes back whatever the user's config says
+/// (`diff.noprefix` would make apply's -p1 strip a real directory; external diffs and textconv
+/// would produce text that is not the file).
+const PATCH_FLAGS: &[&str] = &["--binary", "--color=never", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
+
 /// The worker's whole change vs. where it branched: committed, uncommitted and new files,
 /// minus its report file.
 fn worker_patch(wt: &Path, base: &str) -> Result<Vec<u8>> {
     git(wt, &["add", "--all", "--intent-to-add"])?;
-    git_bytes(wt, &["diff", "--binary", "--color=never", base, "--", ".", ":(exclude).zag-report.md"])
+    let mut args = vec!["diff"];
+    args.extend_from_slice(PATCH_FLAGS);
+    args.extend_from_slice(&[base, "--", ".", ":(exclude).zag-report.md"]);
+    git_bytes(wt, &args)
 }
 
 pub fn diff(store: &Store, name: &str) -> Result<()> {
@@ -208,23 +218,90 @@ pub fn diff(store: &Store, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `git apply --3way` in `repo` (against `index` instead of the real index, if given).
-/// Returns success and git's output.
-fn apply(repo: &Path, patch: &[u8], index: Option<&Path>) -> Result<(bool, String)> {
+/// Run `git -C repo args`, optionally against another index file and with `input` on stdin.
+/// Returns success, stdout, and stdout+stderr for messages.
+fn git_run(repo: &Path, args: &[&str], index: Option<&Path>, input: Option<&[u8]>) -> Result<(bool, Vec<u8>, String)> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(["apply", "--3way", "--whitespace=nowarn"]);
+    cmd.arg("-C").arg(repo).args(args);
     if let Some(index) = index {
-        cmd.arg("--cached").env("GIT_INDEX_FILE", index);
+        cmd.env("GIT_INDEX_FILE", index);
     }
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    let mut child = cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     // If git quits early its own error says why; a broken pipe here would only hide that.
-    let wrote = child.stdin.take().context("git apply stdin")?.write_all(patch);
+    let wrote = match input {
+        Some(input) => child.stdin.take().context("git stdin")?.write_all(input),
+        None => Ok(()),
+    };
     let out = child.wait_with_output()?;
     let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     if out.status.success() {
-        wrote.context("feeding the patch to git apply")?;
+        wrote.with_context(|| format!("feeding git {}", args.join(" ")))?;
     }
-    Ok((out.status.success(), msg.trim().to_string()))
+    Ok((out.status.success(), out.stdout, msg.trim().to_string()))
+}
+
+/// Removes the temporary index file however `apply_to_checkout` exits.
+struct TempIndex(PathBuf);
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("lock"));
+    }
+}
+
+/// 3-way-apply `patch` to the working tree of `repo`, on top of whatever uncommitted (staged or
+/// not) changes are there, leaving the real index untouched. All or nothing: on a conflict or any
+/// other failure the working tree is left as it was. Returns git's message on failure.
+///
+/// `git apply --3way` alone won't do: it works on the index (whose entries are often HEAD's, not
+/// the working tree's) and refuses files whose working copy differs from the index. So:
+/// 1. a temporary index gets a snapshot W of the working tree (`git add --all`);
+/// 2. the patch is 3-way-applied to that index only (`--cached`): conflicts stay in the temp file;
+/// 3. the merged result M is written out, and the plain diff W..M is applied to the working tree,
+///    which matches W, so it applies cleanly (and atomically) without touching the real index.
+fn apply_to_checkout(repo: &Path, patch: &[u8]) -> Result<std::result::Result<(), String>> {
+    let index = PathBuf::from(git(repo, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = TempIndex(index.with_file_name(format!("zag-merge-index-{}-{seq}", std::process::id())));
+    let _ = std::fs::remove_file(&tmp.0);
+    if index.exists() {
+        // Starting from the real index keeps its stat cache, so `add --all` only hashes changed files.
+        std::fs::copy(&index, &tmp.0).context("copying the index for a trial merge")?;
+    }
+    let t = Some(tmp.0.as_path());
+    let step = |args: &[&str], input: Option<&[u8]>| -> Result<std::result::Result<String, String>> {
+        let (ok, out, msg) = git_run(repo, args, t, input)?;
+        Ok(if ok { Ok(String::from_utf8_lossy(&out).trim().to_string()) } else { Err(msg) })
+    };
+    if let Err(m) = step(&["add", "--all", "--", ":/"], None)? {
+        bail!("snapshotting the working tree failed: {m}");
+    }
+    let before = match step(&["write-tree"], None)? {
+        Ok(t) => t,
+        Err(m) => bail!("snapshotting the working tree failed: {m}"),
+    };
+    if let Err(m) = step(&["apply", "--cached", "--3way", "--whitespace=nowarn"], Some(patch))? {
+        return Ok(Err(m));
+    }
+    let after = match step(&["write-tree"], None)? {
+        Ok(t) => t,
+        Err(m) => return Ok(Err(m)),
+    };
+    let mut args = vec!["diff", "--no-renames"];
+    args.extend_from_slice(PATCH_FLAGS);
+    args.extend_from_slice(&[&before, &after]);
+    let (ok, change, msg) = git_run(repo, &args, t, None)?;
+    if !ok {
+        return Ok(Err(msg));
+    }
+    if change.is_empty() {
+        return Ok(Ok(()));
+    }
+    // No --index/--cached: only the working tree is written, never the real index.
+    let (ok, _, msg) = git_run(repo, &["apply", "--whitespace=nowarn"], None, Some(&change))?;
+    Ok(if ok { Ok(()) } else { Err(msg) })
 }
 
 /// Stable for a given zag build; a rebuild between merge and rm at worst makes rm ask for --force.
@@ -242,23 +319,8 @@ pub fn merge(store: &Store, name: &str) -> Result<()> {
     if patch.is_empty() {
         bail!("{name} has no changes to merge");
     }
-    // A conflicting `git apply --3way` writes the clean files and conflict markers into the main
-    // checkout. Try it first on a copy of the index, so a conflict leaves the main checkout alone.
-    let index = PathBuf::from(git(&repo, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
-    let trial = std::env::temp_dir().join(format!("zag-merge-index-{}", std::process::id()));
-    let _ = std::fs::remove_file(&trial);
-    if index.exists() {
-        std::fs::copy(&index, &trial).context("copying the index for a trial merge")?;
-    }
-    let tried = apply(&repo, &patch, Some(&trial));
-    let _ = std::fs::remove_file(&trial);
-    let (ok, msg) = tried?;
-    if !ok {
+    if let Err(msg) = apply_to_checkout(&repo, &patch)? {
         bail!("merge of {name} into {} had conflicts or failed; nothing was applied:\n{msg}", repo.display());
-    }
-    let (ok, msg) = apply(&repo, &patch, None)?;
-    if !ok {
-        bail!("merge of {name} into {} failed:\n{msg}", repo.display());
     }
     rec.merged = true;
     rec.merged_patch = Some(patch_hash(&patch));
@@ -303,4 +365,268 @@ pub fn rm(store: &Store, session: &str, name: &str, force: bool) -> Result<()> {
     store.remove_pane(&key)?;
     println!("removed {name}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A throwaway repo: base commit with a.txt (10 lines), b.txt and img.bin; a worktree-free
+    /// "worker" is simulated by building patches with `git diff` between commits of the same repo.
+    struct Repo(PathBuf);
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl Repo {
+        fn new(tag: &str) -> Repo {
+            let dir = std::env::temp_dir().join(format!("zag-test-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let r = Repo(dir);
+            r.git(&["init", "-q", "-b", "main"]);
+            r.git(&["config", "user.email", "t@t"]);
+            r.git(&["config", "user.name", "t"]);
+            r.write("a.txt", &lines(|_| None));
+            r.write("b.txt", "bee\n");
+            std::fs::write(r.0.join("img.bin"), [0u8, 1, 2, 255, 0, 7]).unwrap();
+            r.git(&["add", "-A"]);
+            r.git(&["commit", "-qm", "base"]);
+            r
+        }
+        fn git(&self, args: &[&str]) -> String {
+            git(&self.0, args).unwrap()
+        }
+        fn write(&self, f: &str, s: &str) {
+            std::fs::write(self.0.join(f), s).unwrap();
+        }
+        fn read(&self, f: &str) -> Option<String> {
+            std::fs::read_to_string(self.0.join(f)).ok()
+        }
+        /// Make a worker patch from HEAD: run `edit` on a scratch branch, diff, and come back,
+        /// leaving the working tree and index exactly as they were.
+        fn patch(&self, edit: impl Fn(&Repo)) -> Vec<u8> {
+            let stash = self.git(&["stash", "create"]);
+            let base = if stash.is_empty() { self.git(&["rev-parse", "HEAD"]) } else { stash };
+            let wt = self.0.with_extension("wt");
+            let _ = std::fs::remove_dir_all(&wt);
+            self.git(&["worktree", "add", "-q", "--detach", &wt.display().to_string(), &base]);
+            let w = Repo(wt);
+            edit(&w);
+            w.git(&["add", "-A", "--intent-to-add"]);
+            let p = git_bytes(&w.0, &["diff", "--binary", "--color=never", &base]).unwrap();
+            self.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+            std::mem::forget(w);
+            p
+        }
+        /// Working tree + index fingerprint.
+        fn state(&self) -> (String, String, Vec<(String, Option<String>)>) {
+            let files = ["a.txt", "b.txt", "c.txt", "new.txt"]
+                .iter()
+                .map(|f| (f.to_string(), self.read(f)))
+                .collect();
+            (self.git(&["status", "--porcelain=v2", "--untracked-files=all"]), self.git(&["ls-files", "-s"]), files)
+        }
+    }
+    fn lines(f: impl Fn(usize) -> Option<&'static str>) -> String {
+        (0..10).map(|i| format!("{}\n", f(i).map(String::from).unwrap_or(format!("line {i}")))).collect()
+    }
+
+    #[test]
+    fn unstaged_change_same_file_other_hunk() {
+        let r = Repo::new("a");
+        r.write("a.txt", &lines(|i| (i == 1).then_some("user")));
+        let index_before = r.git(&["ls-files", "-s"]);
+        // Base includes the user's edit (as when a worker is started with `--base $(git stash create)`),
+        // so here the checkout equals the base; the 3-way case is `three_way_when_checkout_moved_on`.
+        let p = r.patch(|w| w.write("a.txt", &lines(|i| match i { 1 => Some("user"), 8 => Some("worker"), _ => None })));
+        apply_to_checkout(&r.0, &p).unwrap().unwrap();
+        assert_eq!(r.read("a.txt").unwrap(), lines(|i| match i { 1 => Some("user"), 8 => Some("worker"), _ => None }));
+        assert_eq!(r.git(&["ls-files", "-s"]), index_before);
+    }
+
+    #[test]
+    fn three_way_when_checkout_moved_on() {
+        let r = Repo::new("b");
+        let p = r.patch(|w| w.write("a.txt", &lines(|i| (i == 8).then_some("worker"))));
+        // The user edits after the worker branched off.
+        r.write("a.txt", &lines(|i| (i == 1).then_some("user")));
+        apply_to_checkout(&r.0, &p).unwrap().unwrap();
+        assert_eq!(r.read("a.txt").unwrap(), lines(|i| match i { 1 => Some("user"), 8 => Some("worker"), _ => None }));
+        assert!(r.git(&["diff", "--cached"]).is_empty());
+    }
+
+    #[test]
+    fn conflict_changes_nothing() {
+        let r = Repo::new("c");
+        let p = r.patch(|w| {
+            w.write("a.txt", &lines(|i| (i == 4).then_some("worker")));
+            w.write("b.txt", "worker bee\n");
+            w.write("new.txt", "new\n");
+        });
+        r.write("a.txt", &lines(|i| (i == 4).then_some("user")));
+        r.git(&["add", "a.txt"]);
+        r.write("a.txt", &lines(|i| (i == 4).then_some("user, again")));
+        let before = r.state();
+        let err = apply_to_checkout(&r.0, &p).unwrap().unwrap_err();
+        assert!(err.contains("conflict"), "{err}");
+        assert_eq!(r.state(), before);
+    }
+
+    #[test]
+    fn staged_changes_kept() {
+        let r = Repo::new("d");
+        r.write("a.txt", &lines(|i| (i == 1).then_some("staged")));
+        r.git(&["add", "a.txt"]);
+        r.write("b.txt", "unstaged bee\n");
+        let index_before = r.git(&["ls-files", "-s"]);
+        let p = r.patch(|w| {
+            w.write("a.txt", &lines(|i| match i { 1 => Some("staged"), 8 => Some("worker"), _ => None }));
+            w.write("b.txt", "unstaged bee\nworker bee\n");
+        });
+        apply_to_checkout(&r.0, &p).unwrap().unwrap();
+        assert_eq!(r.git(&["ls-files", "-s"]), index_before);
+        assert_eq!(r.read("a.txt").unwrap(), lines(|i| match i { 1 => Some("staged"), 8 => Some("worker"), _ => None }));
+        assert_eq!(r.read("b.txt").unwrap(), "unstaged bee\nworker bee\n");
+        // The staged version is still what's staged.
+        assert_eq!(r.git(&["show", ":a.txt"]) + "\n", lines(|i| (i == 1).then_some("staged")));
+    }
+
+    #[test]
+    fn new_deleted_and_binary_files() {
+        let r = Repo::new("e");
+        r.write("c.txt", "untracked user file\n");
+        let index_before = r.git(&["ls-files", "-s"]);
+        let p = r.patch(|w| {
+            w.write("new.txt", "new\n");
+            std::fs::remove_file(w.0.join("b.txt")).unwrap();
+            std::fs::write(w.0.join("img.bin"), [9u8, 0, 8, 255, 0]).unwrap();
+        });
+        apply_to_checkout(&r.0, &p).unwrap().unwrap();
+        assert_eq!(r.read("new.txt").unwrap(), "new\n");
+        assert!(r.read("b.txt").is_none());
+        assert_eq!(std::fs::read(r.0.join("img.bin")).unwrap(), [9u8, 0, 8, 255, 0]);
+        assert_eq!(r.read("c.txt").unwrap(), "untracked user file\n");
+        assert_eq!(r.git(&["ls-files", "-s"]), index_before);
+    }
+
+    #[test]
+    fn new_file_clashing_with_untracked_fails_cleanly() {
+        let r = Repo::new("f");
+        let p = r.patch(|w| {
+            w.write("new.txt", "worker\n");
+            w.write("b.txt", "worker bee\n");
+        });
+        r.write("new.txt", "user's own\n");
+        let before = r.state();
+        assert!(apply_to_checkout(&r.0, &p).unwrap().is_err());
+        assert_eq!(r.state(), before);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        git(dir, args).unwrap()
+    }
+    fn repo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("zag-rtest-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/deep")).unwrap();
+        sh(&dir, &["init", "-q", "-b", "main"]);
+        sh(&dir, &["config", "user.email", "t@t"]);
+        sh(&dir, &["config", "user.name", "t"]);
+        let body: String = (0..10).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(dir.join("sub/deep/x.txt"), &body).unwrap();
+        std::fs::write(dir.join("sub/y.txt"), "why\n").unwrap();
+        sh(&dir, &["add", "-A"]);
+        sh(&dir, &["commit", "-qm", "base"]);
+        dir
+    }
+    /// Worker patch: a linked worktree off HEAD, edited, diffed like `worker_patch`.
+    fn patch(dir: &Path, edit: impl Fn(&Path)) -> Vec<u8> {
+        let wt = dir.with_extension("wt");
+        let _ = std::fs::remove_dir_all(&wt);
+        sh(dir, &["worktree", "add", "-q", "--detach", &wt.display().to_string(), "HEAD"]);
+        edit(&wt);
+        let base = sh(dir, &["rev-parse", "HEAD"]);
+        let p = worker_patch(&wt, &base).unwrap();
+        sh(dir, &["worktree", "remove", "--force", &wt.display().to_string()]);
+        p
+    }
+    fn leftovers(dir: &Path) -> Vec<String> {
+        let gd = PathBuf::from(sh(dir, &["rev-parse", "--path-format=absolute", "--git-dir"]));
+        std::fs::read_dir(gd).unwrap().filter_map(|e| {
+            let n = e.unwrap().file_name().to_string_lossy().to_string();
+            n.starts_with("zag-merge-index").then_some(n)
+        }).collect()
+    }
+
+    #[test]
+    fn subdir_rename_and_cleanup() {
+        let dir = repo("ren");
+        let p = patch(&dir, |w| {
+            std::fs::rename(w.join("sub/deep/x.txt"), w.join("sub/moved.txt")).unwrap();
+            std::fs::write(w.join("sub/deep/new.txt"), "n\n").unwrap();
+        });
+        assert!(String::from_utf8_lossy(&p).contains("rename from"), "{}", String::from_utf8_lossy(&p));
+        // User edits the renamed file meanwhile, unstaged.
+        let body: String = (0..10).map(|i| if i == 2 { "user\n".into() } else { format!("line {i}\n") }).collect();
+        std::fs::write(dir.join("sub/deep/x.txt"), &body).unwrap();
+        let idx = sh(&dir, &["ls-files", "-s"]);
+        apply_to_checkout(&dir, &p).unwrap().unwrap();
+        assert!(!dir.join("sub/deep/x.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("sub/moved.txt")).unwrap(), body);
+        assert_eq!(std::fs::read_to_string(dir.join("sub/deep/new.txt")).unwrap(), "n\n");
+        assert_eq!(sh(&dir, &["ls-files", "-s"]), idx);
+        assert!(leftovers(&dir).is_empty());
+        // Conflict path cleans up too.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_noprefix_config() {
+        let dir = repo("nopfx");
+        sh(&dir, &["config", "diff.noprefix", "true"]);
+        let p = patch(&dir, |w| std::fs::write(w.join("sub/deep/added.txt"), "a\n").unwrap());
+        let r = apply_to_checkout(&dir, &p).unwrap();
+        let ok = dir.join("sub/deep/added.txt").exists();
+        let wrong = dir.join("deep/added.txt").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(r.is_ok() && ok && !wrong, "result {r:?}, right place {ok}, wrong place {wrong}");
+    }
+
+    #[test]
+    fn checkout_is_linked_worktree() {
+        let dir = repo("lwt");
+        let main = dir.with_extension("main");
+        let _ = std::fs::remove_dir_all(&main);
+        sh(&dir, &["worktree", "add", "-q", "-b", "m", &main.display().to_string()]);
+        std::fs::write(main.join("sub/y.txt"), "why\nuser\n").unwrap();
+        sh(&main, &["add", "sub/y.txt"]);
+        let idx = sh(&main, &["ls-files", "-s"]);
+        let p = patch(&main, |w| std::fs::write(w.join("sub/deep/x.txt"), "worker\n").unwrap());
+        apply_to_checkout(&main, &p).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(main.join("sub/deep/x.txt")).unwrap(), "worker\n");
+        assert_eq!(sh(&main, &["ls-files", "-s"]), idx);
+        assert!(leftovers(&main).is_empty());
+        sh(&dir, &["worktree", "remove", "--force", &main.display().to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn already_applied_is_ok_and_conflict_cleans_up() {
+        let dir = repo("again");
+        let p = patch(&dir, |w| std::fs::write(w.join("sub/y.txt"), "worker\n").unwrap());
+        apply_to_checkout(&dir, &p).unwrap().unwrap();
+        apply_to_checkout(&dir, &p).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("sub/y.txt")).unwrap(), "worker\n");
+        std::fs::write(dir.join("sub/y.txt"), "user\n").unwrap();
+        assert!(apply_to_checkout(&dir, &p).unwrap().is_err());
+        assert!(leftovers(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

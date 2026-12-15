@@ -62,6 +62,8 @@ struct State {
     delivered: BTreeMap<u32, u128>,
     /// panes waiting for the Enter after a paste
     pending_enter: Vec<(u32, u128)>,
+    /// pane id -> when its current turn started (launched, typed into by us, or seen working)
+    turn_start: BTreeMap<u32, u128>,
     timers: usize,
     enter_armed: bool,
 }
@@ -150,6 +152,7 @@ impl State {
         self.pending_enter.retain(|(p, _)| *p != id);
         self.fresh.remove(&id);
         self.worked.remove(&id);
+        self.turn_start.remove(&id);
         self.dead.insert(id);
     }
 
@@ -181,6 +184,7 @@ impl State {
             self.dead.remove(&id);
             self.delivered.remove(&id);
             self.pending_enter.retain(|(p, _)| *p != id);
+            self.turn_start.insert(id, now_ms());
             if self.status.get(&id).is_none_or(|s| s == "-") {
                 self.fresh.insert(id);
             } else {
@@ -254,6 +258,11 @@ impl State {
                     let notified_blocked = if state != "blocked" { self.clear_blocked(id) } else { false };
                     if state == "working" {
                         self.delivered.remove(&id);
+                        // A turn we did not start (the user typed into the pane) starts now. Seen
+                        // mid-turn with no history (the plugin restarted): its start is unknown, leave it out.
+                        if prev != "-" || was_fresh {
+                            self.turn_start.entry(id).or_insert_with(now_ms);
+                        }
                         if is_worker {
                             self.worked.insert(id);
                         }
@@ -271,7 +280,14 @@ impl State {
                             .and_then(|a| a.worktree.clone())
                             .map(|w| format!("{w}/.zag-report.md"))
                             .unwrap_or_default();
-                        self.tell_boss(id, format!("[zag] worker `{name}` 停下了。报告：{report}"));
+                        // Rounded up to whole seconds, so a report written by the previous turn in
+                        // the same second never counts as this turn's (mtime >= start means fresh).
+                        let since = self
+                            .turn_start
+                            .remove(&id)
+                            .map(|t| format!("（本轮开始于 {}）", t.div_ceil(1000)))
+                            .unwrap_or_default();
+                        self.tell_boss(id, format!("[zag] worker `{name}` 停下了{since}。报告：{report}"));
                     }
                     if is_worker && state == "blocked" {
                         self.blocked.insert(
@@ -285,6 +301,7 @@ impl State {
                     }
                     if is_worker && state == "error" {
                         self.worked.remove(&id);
+                        self.turn_start.remove(&id);
                         self.tell_boss(id, format!("[zag] worker `{name}` 报错了：{detail}"));
                     }
                 }
@@ -324,6 +341,8 @@ impl State {
             bytes.extend_from_slice(b"\x1b[201~");
             write_to_pane_id(bytes, PaneId::Terminal(id));
             self.delivered.insert(id, now);
+            // The pane was idle: what we just typed starts its next turn.
+            self.turn_start.insert(id, now);
             self.pending_enter.push((id, now));
         }
         self.arm_enter();
