@@ -61,6 +61,12 @@ fn hook_command(agent: &str) -> Result<String> {
     Ok(format!("{} hook stop --agent {agent}", exe.display()))
 }
 
+/// Per-session settings for `claude --settings`: zag's Stop hook, nothing written to the repo.
+pub fn claude_settings() -> Result<String> {
+    let cmd = hook_command("claude")?;
+    Ok(json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": cmd, "timeout": 10 }] }] } }).to_string())
+}
+
 /// Add zag's Stop hook to `<dir>/.claude/settings.local.json`, keeping whatever is there.
 pub fn install_claude(dir: &Path) -> Result<()> {
     let path = dir.join(".claude/settings.local.json");

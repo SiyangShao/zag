@@ -19,6 +19,20 @@ pub struct PaneRecord {
     pub worktree: Option<String>,
     pub agent_session_id: Option<String>,
     pub last_message: Option<String>,
+    /// "boss" or "worker"; None for panes that only joined via `zag name`.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Worker only: who dispatched it, the main checkout, and where it branched from.
+    #[serde(default)]
+    pub boss: Option<String>,
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub merged: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -147,6 +161,21 @@ impl Store {
             }
         }
         bail!("no pane named {target:?} (see `zag ls`)")
+    }
+
+    /// The pane whose alias is `name`, with its record.
+    pub fn by_alias(&self, name: &str) -> Result<(String, PaneRecord)> {
+        self.panes()?
+            .into_iter()
+            .find(|(_, r)| r.aliases.iter().any(|a| a == name))
+            .with_context(|| format!("no pane named {name:?} (see `zag ls`)"))
+    }
+
+    /// Forget a pane entirely: its record and its mailbox.
+    pub fn remove_pane(&self, key: &str) -> Result<()> {
+        let _ = fs::remove_file(self.pane_path(key));
+        let _ = fs::remove_dir_all(self.mail_dir(key));
+        Ok(())
     }
 
     fn mail_dir(&self, key: &str) -> PathBuf {
