@@ -22,11 +22,16 @@ fn via_zag(args: &[&str]) -> Vec<String> {
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(dir, args)?).trim_end().to_string())
+}
+
+/// `git`, stdout byte-for-byte (patches may hold binary hunks and non-UTF-8 text).
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git").arg("--no-optional-locks").arg("-C").arg(dir).args(args).output()?;
     if !out.status.success() {
         bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    Ok(out.stdout)
 }
 
 fn repo_top() -> Result<(PathBuf, String)> {
@@ -140,18 +145,22 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
 /// Start a worker. Workers live in a background tab of their own, stacked; the first one opens it.
 pub fn new(store: &Store, session: &str, me: &str, name: &str, agent: &str, base: &str, prompt: &str) -> Result<()> {
     let live: Vec<String> = zellij::list_panes(session)?.iter().filter(|p| !p.exited).map(|p| p.key()).collect();
-    if let Ok((key, _)) = store.by_alias(name) {
-        if live.contains(&key) {
-            bail!("{name:?} is already taken by a live pane");
-        }
-        store.remove_pane(&key)?;
-    }
+    let stale = match store.by_alias(name) {
+        Ok((key, _)) if live.contains(&key) => bail!("{name:?} is already taken by a live pane"),
+        Ok((key, _)) => Some(key),
+        Err(_) => None,
+    };
     let (top, repo) = repo_top()?;
     let top_s = top.display().to_string();
     let wt = top.parent().context("repo has no parent")?.join(format!("{repo}.wt")).join(name);
     let wt_s = wt.display().to_string();
     let base_sha = git(&top, &["rev-parse", base])?;
     git(&top, &["worktree", "add", "-b", &format!("zag/{name}"), &wt_s, &base_sha])?;
+    // Only now drop the dead pane's record: if the worktree could not be made (its old worktree or
+    // branch is still there), the record is what `zag merge` / `zag rm` need to deal with them.
+    if let Some(key) = stale {
+        store.remove_pane(&key)?;
+    }
 
     let cmd = via_zag(&[
         "_run", name, agent, "--role", "worker", "--boss", me, "--base", &base_sha, "--repo", &top_s, "--", prompt,
@@ -183,9 +192,9 @@ fn worker(store: &Store, name: &str) -> Result<(String, crate::store::PaneRecord
 
 /// The worker's whole change vs. where it branched: committed, uncommitted and new files,
 /// minus its report file.
-fn worker_patch(wt: &Path, base: &str) -> Result<String> {
+fn worker_patch(wt: &Path, base: &str) -> Result<Vec<u8>> {
     git(wt, &["add", "--all", "--intent-to-add"])?;
-    git(wt, &["diff", "--binary", "--color=never", base, "--", ".", ":(exclude).zag-report.md"])
+    git_bytes(wt, &["diff", "--binary", "--color=never", base, "--", ".", ":(exclude).zag-report.md"])
 }
 
 pub fn diff(store: &Store, name: &str) -> Result<()> {
@@ -194,9 +203,36 @@ pub fn diff(store: &Store, name: &str) -> Result<()> {
     if patch.is_empty() {
         println!("(no changes)");
     } else {
-        println!("{patch}");
+        std::io::stdout().write_all(&patch)?;
     }
     Ok(())
+}
+
+/// `git apply --3way` in `repo` (against `index` instead of the real index, if given).
+/// Returns success and git's output.
+fn apply(repo: &Path, patch: &[u8], index: Option<&Path>) -> Result<(bool, String)> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(["apply", "--3way", "--whitespace=nowarn"]);
+    if let Some(index) = index {
+        cmd.arg("--cached").env("GIT_INDEX_FILE", index);
+    }
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // If git quits early its own error says why; a broken pipe here would only hide that.
+    let wrote = child.stdin.take().context("git apply stdin")?.write_all(patch);
+    let out = child.wait_with_output()?;
+    let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if out.status.success() {
+        wrote.context("feeding the patch to git apply")?;
+    }
+    Ok((out.status.success(), msg.trim().to_string()))
+}
+
+/// Stable for a given zag build; a rebuild between merge and rm at worst makes rm ask for --force.
+fn patch_hash(patch: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    patch.hash(&mut h);
+    h.finish()
 }
 
 /// Apply the worker's change to the main checkout, uncommitted: the user commits (and signs) it.
@@ -206,21 +242,26 @@ pub fn merge(store: &Store, name: &str) -> Result<()> {
     if patch.is_empty() {
         bail!("{name} has no changes to merge");
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["apply", "--3way", "--whitespace=nowarn"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child.stdin.take().unwrap().write_all(format!("{patch}\n").as_bytes())?;
-    let out = child.wait_with_output()?;
-    let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    if !out.status.success() {
-        bail!("merge of {name} into {} had conflicts or failed:\n{}", repo.display(), msg.trim());
+    // A conflicting `git apply --3way` writes the clean files and conflict markers into the main
+    // checkout. Try it first on a copy of the index, so a conflict leaves the main checkout alone.
+    let index = PathBuf::from(git(&repo, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
+    let trial = std::env::temp_dir().join(format!("zag-merge-index-{}", std::process::id()));
+    let _ = std::fs::remove_file(&trial);
+    if index.exists() {
+        std::fs::copy(&index, &trial).context("copying the index for a trial merge")?;
+    }
+    let tried = apply(&repo, &patch, Some(&trial));
+    let _ = std::fs::remove_file(&trial);
+    let (ok, msg) = tried?;
+    if !ok {
+        bail!("merge of {name} into {} had conflicts or failed; nothing was applied:\n{msg}", repo.display());
+    }
+    let (ok, msg) = apply(&repo, &patch, None)?;
+    if !ok {
+        bail!("merge of {name} into {} failed:\n{msg}", repo.display());
     }
     rec.merged = true;
+    rec.merged_patch = Some(patch_hash(&patch));
     store.save_pane(&key, &rec)?;
     println!("merged {name} into {} (uncommitted):", repo.display());
     println!("{}", git(&repo, &["status", "--short"])?);
@@ -229,8 +270,20 @@ pub fn merge(store: &Store, name: &str) -> Result<()> {
 
 pub fn rm(store: &Store, session: &str, name: &str, force: bool) -> Result<()> {
     let (key, rec, wt, repo, base) = worker(store, name)?;
-    if !rec.merged && !force && wt.exists() && !worker_patch(&wt, &base)?.is_empty() {
-        bail!("{name} has unmerged changes; `zag merge {name}` first, or `zag rm --force {name}`");
+    if !force && wt.exists() {
+        let patch = worker_patch(&wt, &base)?;
+        if !patch.is_empty() {
+            match rec.merged_patch {
+                None if !rec.merged => {
+                    bail!("{name} has unmerged changes; `zag merge {name}` first, or `zag rm --force {name}`")
+                }
+                Some(h) if h != patch_hash(&patch) => bail!(
+                    "{name} changed since it was merged; review `zag diff {name}` against your checkout, \
+                     or `zag rm --force {name}` to drop the later changes"
+                ),
+                _ => {}
+            }
+        }
     }
     // Forget first: otherwise the plugin sees the pane vanish and reports the worker as gone.
     let _ = plugin::call(session, "forget", name);
@@ -239,8 +292,14 @@ pub fn rm(store: &Store, session: &str, name: &str, force: bool) -> Result<()> {
     }
     if wt.exists() {
         git(&repo, &["worktree", "remove", "--force", &wt.display().to_string()])?;
+    } else {
+        // The directory was deleted by hand: git still counts the branch as checked out there
+        // and refuses to delete it until the stale worktree entry is pruned.
+        let _ = git(&repo, &["worktree", "prune"]);
     }
-    let _ = git(&repo, &["branch", "-D", rec.branch.as_deref().unwrap_or(&format!("zag/{name}"))]);
+    if let Err(e) = git(&repo, &["branch", "-D", rec.branch.as_deref().unwrap_or(&format!("zag/{name}"))]) {
+        eprintln!("zag: warning: {e:#}");
+    }
     store.remove_pane(&key)?;
     println!("removed {name}");
     Ok(())

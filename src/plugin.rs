@@ -21,7 +21,10 @@ fn path() -> Result<PathBuf> {
     let p = base.join("zag").join("zag-plugin.wasm");
     if std::fs::read(&p).ok().as_deref() != Some(WASM) {
         std::fs::create_dir_all(p.parent().unwrap())?;
-        std::fs::write(&p, WASM)?;
+        // Write aside and rename: zellij (or another zag) may be reading the file right now.
+        let tmp = p.with_extension(format!("wasm.{}", std::process::id()));
+        std::fs::write(&tmp, WASM)?;
+        std::fs::rename(&tmp, &p)?;
     }
     Ok(p)
 }
@@ -36,12 +39,18 @@ pub fn call(session: &str, name: &str, payload: &str) -> Result<String> {
         .args(["--session", session, "pipe", "--plugin", &url()?, "--name", name, "--", payload])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context("running zellij pipe")?;
     let start = Instant::now();
     loop {
-        if child.try_wait()?.is_some() {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                // e.g. no such session: without this the caller would take "" for an answer.
+                let mut err = String::new();
+                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+                bail!("zellij pipe {name} failed ({status}): {}", err.trim());
+            }
             break;
         }
         if start.elapsed() > Duration::from_secs(8) {

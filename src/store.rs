@@ -30,6 +30,9 @@ pub struct PaneRecord {
     pub branch: Option<String>,
     #[serde(default)]
     pub merged: bool,
+    /// Hash of the patch `zag merge` applied, so `zag rm` can tell if the worker changed more since.
+    #[serde(default)]
+    pub merged_patch: Option<u64>,
 }
 
 pub struct Store {

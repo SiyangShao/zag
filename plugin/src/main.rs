@@ -6,12 +6,14 @@
 //! - Tells a worker's boss when the worker stops, gets blocked, or goes away.
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zellij_tile::prelude::*;
 
 /// A delivered pane is left alone this long unless it starts working (covers a missed injection).
 const AWAIT_MS: u128 = 20_000;
+/// Wait this long before reporting `blocked`, ignoring brief startup/auto-approve transients.
+const BLOCKED_MS: u128 = 5_000;
 /// Gap between a paste and the Enter that submits it, so the TUI has handled the paste.
 const ENTER_DELAY_S: f64 = 0.3;
 const TICK_S: f64 = 3.0;
@@ -34,17 +36,34 @@ struct Send {
     body: String,
 }
 
+struct Blocked {
+    since: u128,
+    detail: String,
+    notified: bool,
+}
+
 #[derive(Default)]
 struct State {
-    granted: bool,
+    granted: Option<bool>,
+    have_panes: bool,
     /// pane id -> lowercase program state ("-" when the program reports none)
     status: BTreeMap<u32, String>,
     agents: BTreeMap<u32, Agent>,
+    /// panes that exited or were forgotten; `sync` must not resurrect them
+    dead: BTreeSet<u32>,
+    /// panes registered via `register` whose first non-"-" status has not been seen yet
+    fresh: BTreeSet<u32>,
+    /// workers that entered `working` in the current unfinished turn
+    worked: BTreeSet<u32>,
+    /// workers currently in `blocked`, debounced before telling boss
+    blocked: BTreeMap<u32, Blocked>,
     queue: BTreeMap<u32, Vec<String>>,
     /// pane id -> when we last typed into it
     delivered: BTreeMap<u32, u128>,
     /// panes waiting for the Enter after a paste
     pending_enter: Vec<(u32, u128)>,
+    timers: usize,
+    enter_armed: bool,
 }
 
 register_plugin!(State);
@@ -54,6 +73,7 @@ fn now_ms() -> u128 {
 }
 
 fn pane_num(key: &str) -> Option<u32> {
+    let key = key.trim();
     key.strip_prefix("terminal_").unwrap_or(key).parse().ok()
 }
 
@@ -66,13 +86,109 @@ impl State {
         self.agents.get(&id).map(|a| a.name.clone()).unwrap_or_else(|| format!("terminal_{id}"))
     }
 
-    fn register(&mut self, a: Agent, replace: bool) {
-        let Some(id) = pane_num(&a.pane) else { return };
-        if !replace && self.agents.contains_key(&id) {
-            return;
+    fn boss_id(&self, a: &Agent) -> Option<u32> {
+        let b = a.boss.as_deref()?;
+        pane_num(b).or_else(|| self.by_name(b))
+    }
+
+    fn arm(&mut self, secs: f64) {
+        set_timeout(secs);
+        self.timers += 1;
+    }
+
+    fn arm_enter(&mut self) {
+        if !self.pending_enter.is_empty() && !self.enter_armed {
+            self.enter_armed = true;
+            self.arm(ENTER_DELAY_S);
         }
-        self.agents.retain(|other, x| *other == id || x.name != a.name);
+    }
+
+    fn arm_tick(&mut self) {
+        if self.timers == 0 && self.granted == Some(true) {
+            self.arm(TICK_S);
+        }
+    }
+
+    fn clear_blocked(&mut self, id: u32) -> bool {
+        let notified = self.blocked.remove(&id).is_some_and(|b| b.notified);
+        if notified {
+            let prefix = format!("[zag] worker `{}` 卡在确认框（", self.label(id));
+            if let Some(boss) = self.agents.get(&id).and_then(|a| self.boss_id(a))
+                && let Some(q) = self.queue.get_mut(&boss)
+            {
+                q.retain(|m| !m.starts_with(&prefix));
+            }
+        }
+        notified
+    }
+
+    fn flush_blocked(&mut self) {
+        let now = now_ms();
+        let due: Vec<(u32, String)> = self
+            .blocked
+            .iter_mut()
+            .filter(|(_, b)| !b.notified && now.saturating_sub(b.since) >= BLOCKED_MS)
+            .map(|(id, b)| {
+                b.notified = true;
+                (*id, b.detail.clone())
+            })
+            .collect();
+        for (id, detail) in due {
+            let name = self.label(id);
+            self.tell_boss(
+                id,
+                format!("[zag] worker `{name}` 卡在确认框（{detail}），需要用户去 zag-workers tab 里处理。"),
+            );
+        }
+    }
+
+    fn forget_pane(&mut self, id: u32) {
+        self.clear_blocked(id);
+        self.agents.remove(&id);
+        self.queue.remove(&id);
+        self.delivered.remove(&id);
+        self.pending_enter.retain(|(p, _)| *p != id);
+        self.fresh.remove(&id);
+        self.worked.remove(&id);
+        self.dead.insert(id);
+    }
+
+    fn register(&mut self, a: Agent, replace: bool) -> Result<(), String> {
+        let id = pane_num(&a.pane).ok_or_else(|| format!("invalid pane {:?}", a.pane))?;
+        if a.name.trim().is_empty() {
+            return Err("empty agent name".into());
+        }
+        if !replace {
+            if self.dead.contains(&id)
+                || self.agents.contains_key(&id)
+                || self.by_name(&a.name).is_some()
+                || (self.have_panes && !self.status.contains_key(&id))
+            {
+                return Ok(());
+            }
+        } else {
+            let evicted: Vec<u32> = self
+                .agents
+                .iter()
+                .filter(|(other, x)| **other != id && x.name == a.name)
+                .map(|(other, _)| *other)
+                .collect();
+            for old in evicted {
+                self.forget_pane(old);
+            }
+            self.clear_blocked(id);
+            self.worked.remove(&id);
+            self.dead.remove(&id);
+            self.delivered.remove(&id);
+            self.pending_enter.retain(|(p, _)| *p != id);
+            if self.status.get(&id).is_none_or(|s| s == "-") {
+                self.fresh.insert(id);
+            } else {
+                self.fresh.remove(&id);
+            }
+        }
         self.agents.insert(id, a);
+        Ok(())
     }
 
     fn enqueue(&mut self, id: u32, text: String) {
@@ -81,21 +197,28 @@ impl State {
 
     /// Tell a worker's boss something about the worker.
     fn tell_boss(&mut self, worker: u32, text: String) {
-        let boss = self.agents.get(&worker).and_then(|a| a.boss.as_deref()).and_then(pane_num);
-        if let Some(boss) = boss {
+        let Some(boss) = self.agents.get(&worker).and_then(|a| self.boss_id(a)) else { return };
+        if !self.dead.contains(&boss)
+            && (!self.have_panes || self.status.contains_key(&boss) || self.agents.contains_key(&boss))
+        {
             self.enqueue(boss, text);
         }
     }
 
     fn on_panes(&mut self, manifest: PaneManifest) {
+        self.have_panes = true;
         let mut seen = BTreeMap::new();
         for p in manifest.panes.values().flatten().filter(|p| !p.is_plugin) {
             let root = p.program_status.iter().find(|r| r.is_root());
-            let state = root.and_then(|r| r.state.as_ref()).map(|s| s.as_str().to_string()).unwrap_or_else(|| "-".into());
+            let state = root
+                .and_then(|r| r.state.as_ref())
+                .map(|s| s.as_str().to_string())
+                .unwrap_or_else(|| "-".into());
             let detail = root
                 .map(|r| {
                     let kind = r.kind.as_ref().map(|k| k.as_str()).unwrap_or("");
-                    format!("{kind} {}", r.msg.clone().unwrap_or_default()).trim().to_string()
+                    let text = r.msg.as_deref().or(r.title.as_deref()).unwrap_or("");
+                    format!("{kind} {text}").trim().to_string()
                 })
                 .unwrap_or_default();
             seen.insert(p.id, (state, detail, p.exited));
@@ -110,19 +233,38 @@ impl State {
                     if is_worker {
                         self.tell_boss(id, format!("[zag] worker `{name}` 的 pane 已退出或被关闭。"));
                     }
-                    self.agents.remove(&id);
-                    self.queue.remove(&id);
-                    self.status.remove(&id);
+                    self.forget_pane(id);
                 }
                 Some((state, detail, false)) => {
                     let prev = self.status.get(&id).cloned().unwrap_or_else(|| "-".into());
+                    let was_fresh = state != "-" && self.fresh.remove(&id);
                     if state == &prev {
+                        if is_worker && state == "blocked" {
+                            let b = self.blocked.entry(id).or_insert_with(|| Blocked {
+                                since: now_ms(),
+                                detail: detail.clone(),
+                                notified: false,
+                            });
+                            if !b.notified && !detail.is_empty() {
+                                b.detail = detail.clone();
+                            }
+                        }
                         continue;
                     }
+                    let notified_blocked = if state != "blocked" { self.clear_blocked(id) } else { false };
                     if state == "working" {
                         self.delivered.remove(&id);
+                        if is_worker {
+                            self.worked.insert(id);
+                        }
                     }
-                    if is_worker && prev == "working" && matches!(state.as_str(), "done" | "idle") {
+                    let stopped = match state.as_str() {
+                        "done" => matches!(prev.as_str(), "working" | "blocked") || was_fresh,
+                        "idle" => prev == "working" || (prev == "blocked" && (self.worked.contains(&id) || notified_blocked)),
+                        _ => false,
+                    };
+                    if is_worker && stopped {
+                        self.worked.remove(&id);
                         let report = self
                             .agents
                             .get(&id)
@@ -132,25 +274,36 @@ impl State {
                         self.tell_boss(id, format!("[zag] worker `{name}` 停下了。报告：{report}"));
                     }
                     if is_worker && state == "blocked" {
-                        self.tell_boss(
+                        self.blocked.insert(
                             id,
-                            format!("[zag] worker `{name}` 卡在确认框（{detail}），需要用户去 zag-workers tab 里处理。"),
+                            Blocked {
+                                since: now_ms(),
+                                detail: detail.clone(),
+                                notified: false,
+                            },
                         );
                     }
                     if is_worker && state == "error" {
+                        self.worked.remove(&id);
                         self.tell_boss(id, format!("[zag] worker `{name}` 报错了：{detail}"));
                     }
                 }
             }
         }
-        for (id, (state, _, _)) in seen {
-            self.status.insert(id, state);
-        }
+        self.status = seen
+            .into_iter()
+            .filter_map(|(id, (state, _, exited))| (!exited).then_some((id, state)))
+            .collect();
+        self.queue.retain(|id, _| self.status.contains_key(id) || self.agents.contains_key(id));
+        self.flush_blocked();
         self.deliver();
     }
 
     /// Type queued messages into panes that are idle and not just typed into.
     fn deliver(&mut self) {
+        if self.granted == Some(false) {
+            return;
+        }
         let now = now_ms();
         let ready: Vec<u32> = self
             .queue
@@ -158,29 +311,34 @@ impl State {
             .filter(|(_, q)| !q.is_empty())
             .map(|(id, _)| *id)
             .filter(|id| matches!(self.status.get(id).map(String::as_str), Some("idle" | "done" | "error")))
-            .filter(|id| self.delivered.get(id).is_none_or(|t| now - t > AWAIT_MS))
+            .filter(|id| !self.pending_enter.iter().any(|(p, _)| p == id))
+            .filter(|id| self.delivered.get(id).is_none_or(|t| now.saturating_sub(*t) > AWAIT_MS))
             .collect();
         for id in ready {
-            let text = self.queue.remove(&id).unwrap_or_default().join("\n\n");
+            let mut text = self.queue.remove(&id).unwrap_or_default().join("\n\n");
+            while text.contains("\x1b[200~") || text.contains("\x1b[201~") {
+                text = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+            }
             let mut bytes = b"\x1b[200~".to_vec();
             bytes.extend_from_slice(text.as_bytes());
             bytes.extend_from_slice(b"\x1b[201~");
             write_to_pane_id(bytes, PaneId::Terminal(id));
             self.delivered.insert(id, now);
             self.pending_enter.push((id, now));
-            set_timeout(ENTER_DELAY_S);
         }
+        self.arm_enter();
     }
 
     fn flush_enters(&mut self) {
         let now = now_ms();
-        let (due, wait): (Vec<_>, Vec<_>) =
-            self.pending_enter.drain(..).partition(|(_, t)| now - t >= (ENTER_DELAY_S * 1000.0) as u128 - 50);
+        let (due, wait): (Vec<_>, Vec<_>) = self
+            .pending_enter
+            .drain(..)
+            .partition(|(_, t)| now.saturating_sub(*t) >= (ENTER_DELAY_S * 1000.0) as u128 - 50);
         for (id, _) in due {
-            write_to_pane_id(b"\r".to_vec(), PaneId::Terminal(id));
-        }
-        if !wait.is_empty() {
-            set_timeout(ENTER_DELAY_S);
+            if !self.dead.contains(&id) && (!self.have_panes || self.status.contains_key(&id)) {
+                write_to_pane_id(b"\r".to_vec(), PaneId::Terminal(id));
+            }
         }
         self.pending_enter = wait;
     }
@@ -188,7 +346,7 @@ impl State {
     fn ls(&self) -> String {
         let mut out = String::new();
         for (id, a) in &self.agents {
-            let boss = a.boss.as_deref().and_then(pane_num).map(|b| self.label(b)).unwrap_or_default();
+            let boss = self.boss_id(a).map(|b| self.label(b)).unwrap_or_default();
             out.push_str(&format!(
                 "{:<14} {:<7} terminal_{:<4} {:<9} queued={} {}\n",
                 a.name,
@@ -205,22 +363,25 @@ impl State {
     fn handle(&mut self, name: &str, payload: &str) -> Result<String, String> {
         let bad = |e: serde_json::Error| e.to_string();
         match name {
-            "ping" => Ok(format!("granted={}", self.granted)),
+            "ping" => Ok(match self.granted {
+                Some(g) => format!("granted={g}"),
+                // No PermissionRequestResult yet: the CLI treats anything but "granted=true" as not granted.
+                None => "granted=pending".into(),
+            }),
             "register" => {
-                self.register(serde_json::from_str(payload).map_err(bad)?, true);
+                self.register(serde_json::from_str(payload).map_err(bad)?, true)?;
                 Ok("ok".into())
             }
             "sync" => {
                 let agents: Vec<Agent> = serde_json::from_str(payload).map_err(bad)?;
                 for a in agents {
-                    self.register(a, false);
+                    let _ = self.register(a, false);
                 }
                 Ok("ok".into())
             }
             "forget" => {
                 if let Some(id) = self.by_name(payload.trim()) {
-                    self.agents.remove(&id);
-                    self.queue.remove(&id);
+                    self.forget_pane(id);
                 }
                 Ok("ok".into())
             }
@@ -256,10 +417,11 @@ impl ZellijPlugin for State {
     fn update(&mut self, event: Event) -> bool {
         match event {
             Event::PermissionRequestResult(status) => {
-                self.granted = status == PermissionStatus::Granted;
-                if self.granted {
+                let ok = status == PermissionStatus::Granted;
+                self.granted = Some(ok);
+                if ok {
                     hide_self();
-                    set_timeout(TICK_S);
+                    self.arm_tick();
                 }
                 true
             }
@@ -268,9 +430,13 @@ impl ZellijPlugin for State {
                 false
             }
             Event::Timer(_) => {
+                self.timers = self.timers.saturating_sub(1);
+                self.enter_armed = false;
                 self.flush_enters();
+                self.flush_blocked();
                 self.deliver();
-                set_timeout(TICK_S);
+                self.arm_enter();
+                self.arm_tick();
                 false
             }
             _ => false,
@@ -291,7 +457,7 @@ impl ZellijPlugin for State {
     }
 
     fn render(&mut self, _rows: usize, _cols: usize) {
-        if !self.granted {
+        if self.granted != Some(true) {
             println!("zag 需要权限：读取 pane 状态、接收 zag 命令、往 agent pane 里输入消息。");
         } else {
             println!("zag plugin running · {} agents", self.agents.len());
