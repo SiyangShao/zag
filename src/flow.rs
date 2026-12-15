@@ -1,7 +1,7 @@
 //! The workbench flows: open the boss tab, launch agents in panes, dispatch / diff / merge / remove workers.
 
 use crate::store::Store;
-use crate::{hook, prompts, zellij};
+use crate::{plugin, prompts, zellij};
 use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -95,16 +95,23 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
         }
         store.save_pane(&me, &rec)?;
     }
+    // Load the plugin (the boss pane is where the first-time permission prompt shows) and register.
+    let registered = plugin::ensure(&session).and_then(|_| {
+        let worktree = (a.role == "worker").then_some(cwd.as_str());
+        plugin::call(&session, "register", &plugin::agent_json(&me, &a.name, &a.role, a.boss.as_deref(), worktree))
+    });
+    if let Err(e) = registered {
+        eprintln!("zag: warning: {e:#}");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
 
     let zag = zag_bin();
-    let boss = a.boss.as_deref().unwrap_or("boss");
     let branch = format!("zag/{}", a.name);
     let mut cmd = match (a.agent.as_str(), a.role.as_str()) {
         ("claude", role) => {
-            let rules =
-                if role == "boss" { prompts::boss(&zag) } else { prompts::worker(&zag, &a.name, boss, &cwd, &branch) };
+            let rules = if role == "boss" { prompts::boss(&zag) } else { prompts::worker(&a.name, &cwd, &branch) };
             let mut c = Command::new("claude");
-            c.arg("--settings").arg(hook::claude_settings()?).arg("--append-system-prompt").arg(rules);
+            c.arg("--append-system-prompt").arg(rules);
             c.arg("-n").arg(&a.name);
             if role == "worker" {
                 c.args(["--permission-mode", "auto"]);
@@ -114,7 +121,7 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
         }
         ("agy", "worker") => {
             // agy has no system-prompt flag: the rules ride along in the first prompt.
-            let rules = prompts::worker(&zag, &a.name, boss, &cwd, &branch);
+            let rules = prompts::worker(&a.name, &cwd, &branch);
             let prompt = format!("{}\n\n---\n{rules}", a.prompt.as_deref().unwrap_or(""));
             // Trust is exact-path in agy; grant it for this session only, nothing is saved.
             let settings = serde_json::json!({ "trustedWorkspaces": [cwd] }).to_string();
@@ -174,10 +181,11 @@ fn worker(store: &Store, name: &str) -> Result<(String, crate::store::PaneRecord
     Ok((key, rec, wt, repo, base))
 }
 
-/// The worker's whole change vs. where it branched: committed, uncommitted and new files.
+/// The worker's whole change vs. where it branched: committed, uncommitted and new files,
+/// minus its report file.
 fn worker_patch(wt: &Path, base: &str) -> Result<String> {
     git(wt, &["add", "--all", "--intent-to-add"])?;
-    git(wt, &["diff", "--binary", "--color=never", base])
+    git(wt, &["diff", "--binary", "--color=never", base, "--", ".", ":(exclude).zag-report.md"])
 }
 
 pub fn diff(store: &Store, name: &str) -> Result<()> {
@@ -224,6 +232,8 @@ pub fn rm(store: &Store, session: &str, name: &str, force: bool) -> Result<()> {
     if !rec.merged && !force && wt.exists() && !worker_patch(&wt, &base)?.is_empty() {
         bail!("{name} has unmerged changes; `zag merge {name}` first, or `zag rm --force {name}`");
     }
+    // Forget first: otherwise the plugin sees the pane vanish and reports the worker as gone.
+    let _ = plugin::call(session, "forget", name);
     if zellij::find_pane(session, &key)?.is_some() {
         let _ = zellij::close(session, &key);
     }
