@@ -73,6 +73,9 @@ struct State {
     turn_start: BTreeMap<u32, u128>,
     timers: usize,
     enter_armed: bool,
+    /// this instance's pane slots: zellij opens one (floating) for every launch, including the
+    /// one `zellij pipe` does; we only want them seen while the permission prompt is up
+    pane_slots: BTreeSet<SlotId>,
 }
 
 register_shared_plugin!(State);
@@ -430,7 +433,28 @@ impl State {
     }
 }
 
+impl State {
+    fn hide_pane_slots(&self) {
+        for &slot in &self.pane_slots {
+            let _ = hide_slot(slot);
+        }
+    }
+}
+
 impl ZellijSharedPlugin for State {
+    fn slot_added(&mut self, slot: Slot) {
+        if slot.kind == SlotKind::Pane {
+            self.pane_slots.insert(slot.id);
+            if self.granted == Some(true) {
+                let _ = hide_slot(slot.id);
+            }
+        }
+    }
+
+    fn slot_removed(&mut self, slot_id: SlotId) {
+        self.pane_slots.remove(&slot_id);
+    }
+
     fn load(&mut self, _config: BTreeMap<String, String>) {
         request_permission(&[
             PermissionType::ReadApplicationState,
@@ -446,7 +470,8 @@ impl ZellijSharedPlugin for State {
                 let ok = status == PermissionStatus::Granted;
                 self.granted = Some(ok);
                 if ok {
-                    hide_self();
+                    // `hide_self` means nothing to a shared plugin; its panes are slots.
+                    self.hide_pane_slots();
                     self.arm_tick();
                 }
                 RenderResponse::All

@@ -71,8 +71,16 @@ pub fn call(session: &str, name: &str, payload: &str) -> Result<String> {
 /// Load the plugin and make sure it may work. The first time, zellij asks the user for permission
 /// in a floating pane; wait for that.
 pub fn ensure(session: &str) -> Result<()> {
-    if call(session, "ping", "{}").is_ok_and(|s| s.starts_with("granted=true")) {
-        return Ok(());
+    // A freshly started instance answers before zellij has handed it its cached permissions, so
+    // give it a moment: only a permission the user never granted should open the prompt.
+    let start = Instant::now();
+    loop {
+        match call(session, "ping", "{}") {
+            Ok(s) if s.starts_with("granted=true") => return Ok(()),
+            Ok(s) if s.starts_with("granted=false") => break,
+            _ if start.elapsed() > Duration::from_secs(2) => break,
+            _ => std::thread::sleep(Duration::from_millis(100)),
+        }
     }
     // The ping above already started the session's shared instance, waiting for a permission
     // prompt the user cannot see. Show the prompt in a floating slot of that same instance, then
