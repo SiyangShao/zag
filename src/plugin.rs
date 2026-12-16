@@ -74,9 +74,9 @@ pub fn ensure(session: &str) -> Result<()> {
     if call(session, "ping", "{}").is_ok_and(|s| s.starts_with("granted=true")) {
         return Ok(());
     }
-    // The ping above already started a background instance, waiting for a permission prompt the
-    // user cannot see. Show the prompt in a floating instance, then close that one again: every
-    // instance of the plugin receives each pipe message, and one must be the only one.
+    // The ping above already started the session's shared instance, waiting for a permission
+    // prompt the user cannot see. Show the prompt in a floating slot of that same instance, then
+    // close the slot again; the instance keeps running in its background slot.
     let out = Command::new("zellij")
         .args(["--session", session, "action", "launch-plugin", "--floating", &url()?])
         .output()?;
@@ -102,7 +102,7 @@ pub fn agent_json(key: &str, name: &str, role: &str, boss: Option<&str>, worktre
     json!({ "pane": key, "name": name, "role": role, "boss": boss, "worktree": worktree }).to_string()
 }
 
-/// Re-teach the plugin our agents (it forgets them if it or zellij restarts); it keeps what it has.
+/// Re-teach the plugin our agents (it forgets them if zellij restarts); it keeps what it has.
 pub fn sync(session: &str, store: &Store) -> Result<()> {
     let agents: Vec<serde_json::Value> = store
         .panes()?

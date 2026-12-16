@@ -4,6 +4,13 @@
 //! - Knows which panes are zag agents (boss / worker), registered by the CLI over `zellij pipe`.
 //! - Queues messages per pane and types them in only when the pane is idle.
 //! - Tells a worker's boss when the worker stops, gets blocked, or goes away.
+//!
+//! It is a zellij *shared* plugin: one instance per session, not one per connected client. A
+//! regular plugin instance belongs to the client that was attached when it loaded, and zellij
+//! drops it when that client detaches, losing every queued message and the worker states it
+//! needs to notice a stop. A shared instance lives until its last slot is closed, so detaching
+//! and re-attaching keeps it; while no client is attached zellij sends it no pane updates, and it
+//! catches up on the first update after a client attaches.
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,7 +75,7 @@ struct State {
     enter_armed: bool,
 }
 
-register_plugin!(State);
+register_shared_plugin!(State);
 
 fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
@@ -423,7 +430,7 @@ impl State {
     }
 }
 
-impl ZellijPlugin for State {
+impl ZellijSharedPlugin for State {
     fn load(&mut self, _config: BTreeMap<String, String>) {
         request_permission(&[
             PermissionType::ReadApplicationState,
@@ -433,7 +440,7 @@ impl ZellijPlugin for State {
         subscribe(&[EventType::PaneUpdate, EventType::PermissionRequestResult, EventType::Timer]);
     }
 
-    fn update(&mut self, event: Event) -> bool {
+    fn update(&mut self, event: Event, _context: EventContext) -> RenderResponse {
         match event {
             Event::PermissionRequestResult(status) => {
                 let ok = status == PermissionStatus::Granted;
@@ -442,11 +449,11 @@ impl ZellijPlugin for State {
                     hide_self();
                     self.arm_tick();
                 }
-                true
+                RenderResponse::All
             }
             Event::PaneUpdate(manifest) => {
                 self.on_panes(manifest);
-                false
+                RenderResponse::Nothing
             }
             Event::Timer(_) => {
                 self.timers = self.timers.saturating_sub(1);
@@ -456,14 +463,14 @@ impl ZellijPlugin for State {
                 self.deliver();
                 self.arm_enter();
                 self.arm_tick();
-                false
+                RenderResponse::Nothing
             }
-            _ => false,
+            _ => RenderResponse::Nothing,
         }
     }
 
-    fn pipe(&mut self, msg: PipeMessage) -> bool {
-        let PipeSource::Cli(id) = &msg.source else { return false };
+    fn pipe(&mut self, msg: PipeMessage, _context: EventContext) -> RenderResponse {
+        let PipeSource::Cli(id) = &msg.source else { return RenderResponse::Nothing };
         if let Some(payload) = &msg.payload {
             let out = match self.handle(&msg.name, payload) {
                 Ok(s) => s,
@@ -472,10 +479,10 @@ impl ZellijPlugin for State {
             cli_pipe_output(id, &out);
         }
         unblock_cli_pipe_input(id);
-        false
+        RenderResponse::Nothing
     }
 
-    fn render(&mut self, _rows: usize, _cols: usize) {
+    fn render(&mut self, _rows: usize, _cols: usize, _slot: SlotId, _client: ClientId) {
         if self.granted != Some(true) {
             println!("zag 需要权限：读取 pane 状态、接收 zag 命令、往 agent pane 里输入消息。");
         } else {
