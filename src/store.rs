@@ -4,6 +4,7 @@
 //! ~/.local/state/zag/<session>/
 //!   lock
 //!   panes/terminal_<id>.json
+//!   prompts/terminal_<id>/GEMINI.md
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,9 @@ pub struct PaneRecord {
     #[serde(default)]
     pub aliases: Vec<String>,
     pub kind: Option<String>,
+    /// The profile it was started with, as `zag ls` shows it: `neon(agy gemini-4-neon/high)`.
+    #[serde(default)]
+    pub profile: Option<String>,
     /// "boss" or "worker".
     #[serde(default)]
     pub role: Option<String>,
@@ -126,8 +130,47 @@ impl Store {
             .with_context(|| format!("no pane named {name:?} (see `zag ls`)"))
     }
 
+    pub fn prompt_dir(&self, key: &str) -> PathBuf {
+        self.root.join("prompts").join(key)
+    }
+
+    /// Write `GEMINI.md` into this pane's prompt directory (creating it and overwriting any
+    /// previous copy), returning the directory path for `agy --add-dir`.
+    pub fn write_prompt(&self, key: &str, content: &str) -> Result<PathBuf> {
+        let dir = self.prompt_dir(key);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("GEMINI.md"), content)?;
+        Ok(dir.canonicalize().unwrap_or(dir))
+    }
+
     pub fn remove_pane(&self, key: &str) -> Result<()> {
         let _ = fs::remove_file(self.pane_path(key));
+        let _ = fs::remove_dir_all(self.prompt_dir(key));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_write_overwrite_and_remove() {
+        let root = std::env::temp_dir().join(format!("zag-store-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("panes")).unwrap();
+        let store = Store { root: root.clone() };
+
+        store.save_pane("terminal_1", &PaneRecord::default()).unwrap();
+        let dir = store.write_prompt("terminal_1", "v1").unwrap();
+        assert_eq!(fs::read_to_string(dir.join("GEMINI.md")).unwrap(), "v1");
+        let dir2 = store.write_prompt("terminal_1", "v2").unwrap();
+        assert_eq!(dir, dir2);
+        assert_eq!(fs::read_to_string(dir.join("GEMINI.md")).unwrap(), "v2");
+
+        store.remove_pane("terminal_1").unwrap();
+        assert!(!store.pane_path("terminal_1").exists());
+        assert!(!store.prompt_dir("terminal_1").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

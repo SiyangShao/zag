@@ -1,3 +1,5 @@
+mod approve;
+mod config;
 mod flow;
 mod plugin;
 mod prompts;
@@ -5,31 +7,71 @@ mod store;
 mod zellij;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::json;
 use store::Store;
 
 /// Multi-agent workbench on zellij. Run `zag` in a git repo to open it.
 #[derive(Parser)]
-#[command(name = "zag")]
+#[command(name = "zag", args_conflicts_with_subcommands = true)]
 struct Cli {
+    #[command(flatten)]
+    up: UpArgs,
     #[command(subcommand)]
     cmd: Option<Cmd>,
+}
+
+/// Which agent to start: a profile from the config, and single-field overrides on top.
+#[derive(Args, Clone, Default)]
+struct AgentOpts {
+    /// Profile from the config (see `zag profiles`).
+    #[arg(short = 'p', long)]
+    profile: Option<String>,
+    /// Agent CLI; a different one than the profile's drops its model, effort and args.
+    #[arg(long, value_parser = ["claude", "agy"])]
+    agent: Option<String>,
+    /// Passed as --model, unchecked; "" passes none.
+    #[arg(long)]
+    model: Option<String>,
+    /// Passed as --effort, unchecked; "" passes none.
+    #[arg(long)]
+    effort: Option<String>,
+}
+
+impl AgentOpts {
+    fn overrides(self) -> config::Overrides {
+        config::Overrides { profile: self.profile, agent: self.agent, model: self.model, effort: self.effort }
+    }
+}
+
+#[derive(Args, Clone, Default)]
+struct UpArgs {
+    #[command(flatten)]
+    opts: AgentOpts,
+    /// Open the tab without switching to it.
+    #[arg(long)]
+    no_focus: bool,
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Write the built-in defaults to ~/.config/zag/config.toml (or the repo's .zag/config.toml).
+    Init {
+        /// Write <main checkout>/.zag/config.toml (and .zag/.gitignore) instead.
+        #[arg(long)]
+        project: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Open the workbench for the current repo (same as plain `zag`).
-    Up {
-        /// Open the tab without switching to it.
-        #[arg(long)]
-        no_focus: bool,
-    },
+    Up(UpArgs),
     /// Start a worker: its own worktree, a pane in the workers tab, an agent with a task.
     New {
         name: String,
-        #[arg(long, value_parser = ["claude", "agy"], default_value = "claude")]
-        agent: String,
+        #[command(flatten)]
+        opts: AgentOpts,
         /// Branch point for the worktree.
         #[arg(long, default_value = "HEAD")]
         base: String,
@@ -53,12 +95,36 @@ enum Cmd {
     },
     /// List zag's agents with their live status.
     Ls,
+    /// Print what an agent's pane shows now.
+    Screen {
+        name: String,
+        /// Include the scrollback.
+        #[arg(long)]
+        full: bool,
+    },
+    /// Approve a worker's confirmation prompt once ("1"), if it still asks about <fragment>.
+    Approve {
+        name: String,
+        /// Part of what the prompt asks about (a command, a file), as `zag screen` showed it.
+        fragment: String,
+    },
+    /// Cancel a worker's confirmation prompt (Esc); the message, if any, is queued for it.
+    Deny { name: String, message: Option<String> },
+    /// List the profiles agents can be started with, after merging the config layers.
+    Profiles,
+    /// Manage zag's config file.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
     /// Print this pane's identity.
     Whoami,
     #[command(name = "_run", hide = true)]
     Run {
         name: String,
-        agent: String,
+        /// The resolved profile, as JSON.
+        #[arg(long)]
+        profile: String,
         #[arg(long, default_value = "worker")]
         role: String,
         #[arg(long)]
@@ -73,11 +139,22 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().cmd.unwrap_or(Cmd::Up { no_focus: false }) {
-        Cmd::Up { no_focus } => flow::up(no_focus),
-        Cmd::Run { name, agent, role, boss, base, repo, prompt } => {
-            flow::run_agent(flow::RunArgs { name, agent, role, boss, base, repo, prompt })
+    let cli = Cli::parse();
+    match cli.cmd.unwrap_or(Cmd::Up(cli.up)) {
+        Cmd::Up(UpArgs { opts, no_focus }) => {
+            let cfg = config::Config::load(&std::env::current_dir()?)?;
+            let profile = cfg.resolve(&cfg.boss, &opts.overrides())?;
+            flow::up(no_focus, &profile)
         }
+        Cmd::Run { name, profile, role, boss, base, repo, prompt } => {
+            let profile = serde_json::from_str(&profile).context("_run --profile")?;
+            flow::run_agent(flow::RunArgs { name, profile, role, boss, base, repo, prompt })
+        }
+        Cmd::Profiles => {
+            print!("{}", config::Config::load(&std::env::current_dir()?)?.describe());
+            Ok(())
+        }
+        Cmd::Config { cmd: ConfigCmd::Init { project } } => config::init(project),
         cmd => {
             let (session, me) = zellij::me().context("not inside a zellij pane")?;
             let store = Store::open(&session)?;
@@ -100,11 +177,18 @@ fn run(cmd: Cmd, store: &Store, session: &str, me: &str) -> Result<()> {
             plugin::sync(session, store)?;
             print!("{}", plugin::call(session, "ls", "{}")?);
         }
-        Cmd::New { name, agent, base, prompt } => flow::new(store, session, me, &name, &agent, &base, &prompt)?,
+        Cmd::New { name, opts, base, prompt } => {
+            let cfg = config::Config::load(&std::env::current_dir()?)?;
+            let profile = cfg.resolve(&cfg.worker, &opts.overrides())?;
+            flow::new(store, session, me, &name, &profile, &base, &prompt)?
+        }
         Cmd::Diff { name } => flow::diff(store, &name)?,
         Cmd::Merge { name } => flow::merge(store, &name)?,
         Cmd::Rm { name, force } => flow::rm(store, session, &name, force)?,
-        Cmd::Up { .. } | Cmd::Run { .. } => unreachable!(),
+        Cmd::Screen { name, full } => approve::screen(store, session, &name, full)?,
+        Cmd::Approve { name, fragment } => approve::approve(store, session, me, &name, &fragment)?,
+        Cmd::Deny { name, message } => approve::deny(store, session, me, &name, message.as_deref())?,
+        Cmd::Up(_) | Cmd::Run { .. } | Cmd::Profiles | Cmd::Config { .. } => unreachable!(),
     }
     Ok(())
 }

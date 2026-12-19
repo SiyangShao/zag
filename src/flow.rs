@@ -1,5 +1,6 @@
 //! The workbench flows: open the boss tab, launch agents in panes, dispatch / diff / merge / remove workers.
 
+use crate::config::{Config, Profile};
 use crate::store::Store;
 use crate::{plugin, prompts, zellij};
 use anyhow::{Context, Result, bail};
@@ -42,15 +43,25 @@ fn repo_top() -> Result<(PathBuf, String)> {
 
 /// `zag` with no arguments: open a tab running the boss for the current repo.
 /// It is an ordinary tab (the user's own tab template, bars included); workers get a tab of their own.
-pub fn up(no_focus: bool) -> Result<()> {
+pub fn up(no_focus: bool, profile: &Profile) -> Result<()> {
     let (top, repo) = repo_top()?;
     let top_s = top.display().to_string();
     let tab = format!("zag:{repo}");
-    let boss = via_zag(&["_run", "boss", "claude", "--role", "boss"]);
+    let profile_json = serde_json::to_string(profile)?;
+    let boss_cmd = |name: &str| via_zag(&["_run", name, "--profile", &profile_json, "--role", "boss"]);
 
     if let Some((session, _)) = zellij::me() {
-        zellij::new_tab_cmd(&session, &tab, &top_s, &boss, no_focus)?;
-        println!("opened tab {tab}");
+        // One session may hold the bosses of several repos; each needs a name of its own, or the
+        // second would take `boss` away from the first (aliases are unique per session).
+        let store = Store::open(&session)?;
+        let live: Vec<String> = zellij::list_panes(&session)?.iter().filter(|p| !p.exited).map(|p| p.key()).collect();
+        let taken = |n: &str| store.by_alias(n).is_ok_and(|(k, _)| live.contains(&k));
+        let name = ["boss".to_string(), format!("boss-{repo}")]
+            .into_iter()
+            .find(|n| !taken(n))
+            .with_context(|| format!("both `boss` and `boss-{repo}` are open in this session (see `zag ls`)"))?;
+        zellij::new_tab_cmd(&session, &tab, &top_s, &boss_cmd(&name), no_focus)?;
+        println!("opened tab {tab}: {name} {}", profile.label());
         return Ok(());
     }
     // Not inside zellij: a session of its own, created in the background, then attached.
@@ -65,14 +76,14 @@ pub fn up(no_focus: bool) -> Result<()> {
         if !ok {
             bail!("could not create zellij session {session}");
         }
-        zellij::new_tab_cmd(&session, &tab, &top_s, &boss, false)?;
+        zellij::new_tab_cmd(&session, &tab, &top_s, &boss_cmd("boss"), false)?;
     }
     Err(Command::new("zellij").args(["attach", &session]).exec()).context("attaching to zellij")
 }
 
 pub struct RunArgs {
     pub name: String,
-    pub agent: String,
+    pub profile: Profile,
     pub role: String,
     pub boss: Option<String>,
     pub base: Option<String>,
@@ -89,7 +100,8 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
         let _lock = store.lock()?;
         store.set_alias(&me, &a.name)?;
         let mut rec = store.pane(&me)?;
-        rec.kind = Some(a.agent.clone());
+        rec.kind = Some(a.profile.agent.clone());
+        rec.profile = Some(a.profile.label());
         rec.role = Some(a.role.clone());
         if a.role == "worker" {
             rec.worktree = Some(cwd.clone());
@@ -103,7 +115,7 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
     // Load the plugin (the boss pane is where the first-time permission prompt shows) and register.
     let registered = plugin::ensure(&session).and_then(|_| {
         let worktree = (a.role == "worker").then_some(cwd.as_str());
-        plugin::call(&session, "register", &plugin::agent_json(&me, &a.name, &a.role, a.boss.as_deref(), worktree))
+        plugin::call(&session, "register", &plugin::agent_json(&me, &a.name, &a.role, a.boss.as_deref(), worktree, Some(&a.profile.label())))
     });
     if let Err(e) = registered {
         eprintln!("zag: warning: {e:#}");
@@ -114,38 +126,110 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
     let branch = format!("zag/{}", a.name);
     // The plugin labels messages with the sender's first alias, else its pane key; match that.
     let boss = a.boss.as_deref().map(|b| store.alias_of(b).unwrap_or_else(|| b.to_string())).unwrap_or_else(|| "boss".into());
-    let mut cmd = match (a.agent.as_str(), a.role.as_str()) {
+    let p = &a.profile;
+    let rules = if a.role == "boss" {
+        // Read now, from the boss's checkout: the profiles it can hand out.
+        let cfg = Config::load(Path::new(&cwd));
+        if let Err(e) = &cfg {
+            eprintln!("zag: warning: {e:#}");
+        }
+        prompts::boss(&zag, &p.agent, cfg.as_ref().map_err(|e| format!("{e:#}")))
+    } else {
+        prompts::worker(&a.name, &boss, &cwd, &branch, &p.agent)
+    };
+    let mut cmd = match (p.agent.as_str(), a.role.as_str()) {
         ("claude", role) => {
-            let rules = if role == "boss" { prompts::boss(&zag) } else { prompts::worker(&a.name, &boss, &cwd, &branch) };
             let mut c = Command::new("claude");
             c.arg("--append-system-prompt").arg(rules);
             c.arg("-n").arg(&a.name);
             if role == "worker" {
                 c.args(["--permission-mode", "auto"]);
             }
+            c.args(p.launch_args());
             c.args(a.prompt.iter());
             c
         }
         ("agy", "worker") => {
-            // agy has no system-prompt flag: the rules ride along in the first prompt.
-            let rules = prompts::worker(&a.name, &boss, &cwd, &branch);
-            let prompt = format!("{}\n\n---\n{rules}", a.prompt.as_deref().unwrap_or(""));
-            // Trust is exact-path in agy; grant it for this session only, nothing is saved.
-            let settings = serde_json::json!({ "trustedWorkspaces": [cwd] }).to_string();
+            let prompt_dir = store.write_prompt(&me, &rules)?.display().to_string();
+            let git_common = git_common_dir(Path::new(&cwd)).context("resolving git common dir")?;
             let mut c = Command::new("agy");
-            c.args(["--settings", &settings, "--mode", "auto", "-i", &prompt]);
+            c.args(agy_worker_args(p, &cwd, &git_common, &prompt_dir, a.prompt.as_deref()));
+            c
+        }
+        ("agy", "boss") => {
+            let prompt_dir = store.write_prompt(&me, &rules)?.display().to_string();
+            let mut c = Command::new("agy");
+            c.args(agy_boss_args(p, &cwd, &prompt_dir, &zag));
             c
         }
         (agent, role) => bail!("unsupported: {agent} as {role}"),
     };
     let err = cmd.exec();
-    eprintln!("zag: failed to start {}: {err}", a.agent);
+    eprintln!("zag: failed to start {}: {err}", p.agent);
     std::thread::sleep(std::time::Duration::from_secs(3600));
     Ok(())
 }
 
+/// Absolute path to the repo's git common dir (the main repo's `.git`), for linked worktrees.
+fn git_common_dir(dir: &Path) -> Result<String> {
+    let raw = git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let p = PathBuf::from(&raw);
+    Ok(p.canonicalize().unwrap_or(p).display().to_string())
+}
+
+/// Launch arguments for an `agy` worker.
+/// Rules enter system instructions via `--add-dir <prompt_dir>` (`GEMINI.md`); the main repo's
+/// `.git` common dir is added so git works inside the linked-worktree sandbox without exposing the
+/// main checkout. Trust is granted for this session only, nothing is saved.
+fn agy_worker_args(p: &Profile, worktree: &str, git_common_dir: &str, prompt_dir: &str, prompt: Option<&str>) -> Vec<String> {
+    let settings = serde_json::json!({
+        "trustedWorkspaces": [worktree, git_common_dir, prompt_dir],
+    })
+    .to_string();
+    let mut args = vec![
+        "--settings".to_string(),
+        settings,
+        "--add-dir".to_string(),
+        prompt_dir.to_string(),
+        "--add-dir".to_string(),
+        git_common_dir.to_string(),
+        "--mode".to_string(),
+        "auto".to_string(),
+    ];
+    args.extend(p.launch_args());
+    if let Some(prompt) = prompt {
+        args.push("-i".to_string());
+        args.push(prompt.to_string());
+    }
+    args
+}
+
+/// Launch arguments for `agy` as boss.
+/// Rules enter system instructions via `--add-dir <prompt_dir>` (`GEMINI.md`), so no `-i` is
+/// passed and the boss waits directly for user input. No `--mode`: the boss asks the user, except
+/// `zag` itself is allowed so it can run outside the sandbox without confirmation.
+fn agy_boss_args(p: &Profile, cwd: &str, prompt_dir: &str, zag_bin: &str) -> Vec<String> {
+    let mut allow = vec!["command(zag)".to_string()];
+    if zag_bin != "zag" {
+        allow.push(format!("command({zag_bin})"));
+    }
+    let settings = serde_json::json!({
+        "trustedWorkspaces": [cwd, prompt_dir],
+        "permissions": { "allow": allow },
+    })
+    .to_string();
+    let mut args = vec![
+        "--settings".to_string(),
+        settings,
+        "--add-dir".to_string(),
+        prompt_dir.to_string(),
+    ];
+    args.extend(p.launch_args());
+    args
+}
+
 /// Start a worker. Workers live in a background tab of their own, stacked; the first one opens it.
-pub fn new(store: &Store, session: &str, me: &str, name: &str, agent: &str, base: &str, prompt: &str) -> Result<()> {
+pub fn new(store: &Store, session: &str, me: &str, name: &str, profile: &Profile, base: &str, prompt: &str) -> Result<()> {
     let live: Vec<String> = zellij::list_panes(session)?.iter().filter(|p| !p.exited).map(|p| p.key()).collect();
     let stale = match store.by_alias(name) {
         Ok((key, _)) if live.contains(&key) => bail!("{name:?} is already taken by a live pane"),
@@ -164,8 +248,9 @@ pub fn new(store: &Store, session: &str, me: &str, name: &str, agent: &str, base
         store.remove_pane(&key)?;
     }
 
+    let profile_json = serde_json::to_string(profile)?;
     let cmd = via_zag(&[
-        "_run", name, agent, "--role", "worker", "--boss", me, "--base", &base_sha, "--repo", &top_s, "--", prompt,
+        "_run", name, "--profile", &profile_json, "--role", "worker", "--boss", me, "--base", &base_sha, "--repo", &top_s, "--", prompt,
     ]);
     // A live worker of this boss to stack onto, if any.
     let sibling = store
@@ -177,7 +262,7 @@ pub fn new(store: &Store, session: &str, me: &str, name: &str, agent: &str, base
         Some(sib) => zellij::new_pane_stacked(session, &sib, name, &wt_s, &cmd)?,
         None => zellij::new_tab_pane(session, &format!("zag-workers:{repo}"), name, &wt_s, &cmd)?,
     };
-    println!("{name}: {agent} worker in {key}, worktree {wt_s}");
+    println!("{name}: {} worker in {key}, worktree {wt_s}", profile.label());
     Ok(())
 }
 
@@ -388,6 +473,7 @@ mod tests {
             r.git(&["init", "-q", "-b", "main"]);
             r.git(&["config", "user.email", "t@t"]);
             r.git(&["config", "user.name", "t"]);
+            r.git(&["config", "commit.gpgsign", "false"]);
             r.write("a.txt", &lines(|_| None));
             r.write("b.txt", "bee\n");
             std::fs::write(r.0.join("img.bin"), [0u8, 1, 2, 255, 0, 7]).unwrap();
@@ -523,6 +609,91 @@ mod tests {
         assert!(apply_to_checkout(&r.0, &p).unwrap().is_err());
         assert_eq!(r.state(), before);
     }
+
+    #[test]
+    fn agy_worker_launch_argv() {
+        let p = Profile {
+            name: "neon".into(),
+            agent: "agy".into(),
+            model: Some("gemini-4-neon".into()),
+            effort: Some("high".into()),
+            args: vec!["--extra".into(), "val".into()],
+            ..Default::default()
+        };
+        let argv = agy_worker_args(&p, "/repo.wt/w1", "/repo/.git", "/state/prompts/terminal_2", Some("fix bug"));
+        assert_eq!(argv[0], "--settings");
+        let settings: serde_json::Value = serde_json::from_str(&argv[1]).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({ "trustedWorkspaces": ["/repo.wt/w1", "/repo/.git", "/state/prompts/terminal_2"] })
+        );
+        assert_eq!(
+            &argv[2..],
+            &[
+                "--add-dir", "/state/prompts/terminal_2",
+                "--add-dir", "/repo/.git",
+                "--mode", "auto",
+                "--model", "gemini-4-neon",
+                "--effort", "high",
+                "--extra", "val",
+                "-i", "fix bug",
+            ]
+        );
+
+        let minimal = Profile { name: "agy".into(), agent: "agy".into(), ..Default::default() };
+        let argv = agy_worker_args(&minimal, "/wt", "/repo/.git", "/prompts/t", None);
+        assert_eq!(&argv[2..], &["--add-dir", "/prompts/t", "--add-dir", "/repo/.git", "--mode", "auto"]);
+    }
+
+    #[test]
+    fn agy_boss_launch_argv() {
+        let p = Profile {
+            name: "neon".into(),
+            agent: "agy".into(),
+            model: Some("gemini-4-neon".into()),
+            effort: Some("high".into()),
+            args: vec!["--verbose".into()],
+            ..Default::default()
+        };
+        let argv = agy_boss_args(&p, "/repo", "/state/prompts/terminal_1", "/home/u/.cargo/bin/zag");
+        assert_eq!(argv[0], "--settings");
+        let settings: serde_json::Value = serde_json::from_str(&argv[1]).unwrap();
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "trustedWorkspaces": ["/repo", "/state/prompts/terminal_1"],
+                "permissions": { "allow": ["command(zag)", "command(/home/u/.cargo/bin/zag)"] }
+            })
+        );
+        assert_eq!(
+            &argv[2..],
+            &[
+                "--add-dir", "/state/prompts/terminal_1",
+                "--model", "gemini-4-neon",
+                "--effort", "high",
+                "--verbose",
+            ]
+        );
+        assert!(!argv.iter().any(|a| a == "-i" || a == "--mode"));
+
+        // Fallback when zag_bin is literally "zag": no duplicate allow rule.
+        let minimal = Profile { name: "agy".into(), agent: "agy".into(), ..Default::default() };
+        let argv = agy_boss_args(&minimal, "/repo", "/prompts/t", "zag");
+        let settings: serde_json::Value = serde_json::from_str(&argv[1]).unwrap();
+        assert_eq!(settings["permissions"]["allow"], serde_json::json!(["command(zag)"]));
+        assert_eq!(&argv[2..], &["--add-dir", "/prompts/t"]);
+    }
+
+    #[test]
+    fn git_common_dir_in_linked_worktree() {
+        let r = Repo::new("gcommon");
+        let wt = r.0.with_extension("wt");
+        let _ = std::fs::remove_dir_all(&wt);
+        r.git(&["worktree", "add", "-q", "--detach", &wt.display().to_string(), "HEAD"]);
+        let common = git_common_dir(&wt).unwrap();
+        assert_eq!(PathBuf::from(&common), r.0.join(".git").canonicalize().unwrap());
+        r.git(&["worktree", "remove", "--force", &wt.display().to_string()]);
+    }
 }
 
 #[cfg(test)]
@@ -539,6 +710,7 @@ mod review_tests {
         sh(&dir, &["init", "-q", "-b", "main"]);
         sh(&dir, &["config", "user.email", "t@t"]);
         sh(&dir, &["config", "user.name", "t"]);
+        sh(&dir, &["config", "commit.gpgsign", "false"]);
         let body: String = (0..10).map(|i| format!("line {i}\n")).collect();
         std::fs::write(dir.join("sub/deep/x.txt"), &body).unwrap();
         std::fs::write(dir.join("sub/y.txt"), "why\n").unwrap();

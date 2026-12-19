@@ -103,3 +103,27 @@ pub fn close(session: &str, key: &str) -> Result<()> {
     action(session, &["close-pane", "--pane-id", key])?;
     Ok(())
 }
+
+/// What pane `key` shows now (`full`: with its scrollback), as plain text.
+pub fn dump_screen(session: &str, key: &str, full: bool) -> Result<String> {
+    let mut args = vec!["dump-screen", "--pane-id", key];
+    if full {
+        args.push("--full");
+    }
+    action(session, &args)
+}
+
+/// Type `chars` into pane `key`, as if from the keyboard.
+pub fn write_chars(session: &str, key: &str, chars: &str) -> Result<()> {
+    action(session, &["write-chars", "--pane-id", key, chars])?;
+    Ok(())
+}
+
+/// Write raw bytes to pane `key` (e.g. 27 for Esc).
+pub fn write_bytes(session: &str, key: &str, bytes: &[u8]) -> Result<()> {
+    let bytes: Vec<String> = bytes.iter().map(u8::to_string).collect();
+    let mut args = vec!["write", "--pane-id", key];
+    args.extend(bytes.iter().map(String::as_str));
+    action(session, &args)?;
+    Ok(())
+}

@@ -106,8 +106,15 @@ pub fn ensure(session: &str) -> Result<()> {
     bail!("zag plugin was not granted permission")
 }
 
-pub fn agent_json(key: &str, name: &str, role: &str, boss: Option<&str>, worktree: Option<&str>) -> String {
-    json!({ "pane": key, "name": name, "role": role, "boss": boss, "worktree": worktree }).to_string()
+pub fn agent_json(
+    key: &str,
+    name: &str,
+    role: &str,
+    boss: Option<&str>,
+    worktree: Option<&str>,
+    profile: Option<&str>,
+) -> String {
+    json!({ "pane": key, "name": name, "role": role, "boss": boss, "worktree": worktree, "profile": profile }).to_string()
 }
 
 /// Re-teach the plugin our agents (it forgets them if zellij restarts); it keeps what it has.
@@ -117,7 +124,9 @@ pub fn sync(session: &str, store: &Store) -> Result<()> {
         .into_iter()
         .filter_map(|(key, r)| {
             let name = r.aliases.first()?.clone();
-            Some(json!({ "pane": key, "name": name, "role": r.role?, "boss": r.boss, "worktree": r.worktree }))
+            Some(json!({
+                "pane": key, "name": name, "role": r.role?, "boss": r.boss, "worktree": r.worktree, "profile": r.profile,
+            }))
         })
         .collect();
     call(session, "sync", &serde_json::Value::Array(agents).to_string())?;

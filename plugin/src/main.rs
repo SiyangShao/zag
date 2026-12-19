@@ -34,6 +34,9 @@ struct Agent {
     boss: Option<String>,
     #[serde(default)]
     worktree: Option<String>,
+    /// The profile it was started with, e.g. `neon(agy gemini-4-neon/high)`; only shown by `ls`.
+    #[serde(default)]
+    profile: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -147,9 +150,14 @@ impl State {
             .collect();
         for (id, detail) in due {
             let name = self.label(id);
+            // Must start with the prefix `clear_blocked` withdraws.
             self.tell_boss(
                 id,
-                format!("[zag] worker `{name}` 卡在确认框（{detail}），需要用户去 zag-workers tab 里处理。"),
+                format!(
+                    "[zag] worker `{name}` 卡在确认框（{detail}）。`zag screen {name}` 看完整内容；\
+                     `zag approve {name} \"<片段>\"` 批准一次 / `zag deny {name} \"<原因>\"` 拒绝，\
+                     或请用户去 zag-workers tab 处理。"
+                ),
             );
         }
     }
@@ -377,11 +385,12 @@ impl State {
         for (id, a) in &self.agents {
             let boss = self.boss_id(a).map(|b| self.label(b)).unwrap_or_default();
             out.push_str(&format!(
-                "{:<14} {:<7} terminal_{:<4} {:<9} queued={} {}\n",
+                "{:<14} {:<7} terminal_{:<4} {:<9} {:<34} queued={} {}\n",
                 a.name,
                 a.role,
                 id,
                 self.status.get(id).map(String::as_str).unwrap_or("-"),
+                a.profile.as_deref().unwrap_or("-"),
                 self.queue.get(id).map_or(0, Vec::len),
                 if boss.is_empty() { String::new() } else { format!("boss={boss}") }
             ));
@@ -428,6 +437,12 @@ impl State {
                 })
             }
             "ls" => Ok(self.ls()),
+            // `terminal_<id> <state>` of one agent, by name.
+            "status" => {
+                let name = payload.trim();
+                let id = self.by_name(name).ok_or_else(|| format!("no agent named {name:?}"))?;
+                Ok(format!("terminal_{id} {}", self.status.get(&id).map(String::as_str).unwrap_or("-")))
+            }
             other => Err(format!("unknown command {other}")),
         }
     }

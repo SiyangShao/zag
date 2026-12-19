@@ -3,8 +3,8 @@
 **English** · [简体中文](README.zh-CN.md)
 
 A thin multi-agent workbench on [zellij](https://zellij.dev). In a git repo, run `zag`: you get a
-**boss** agent (Claude Code) that splits your task, dispatches **workers** (Claude Code or
-Antigravity `agy`) into their own git worktrees, reviews their changes, merges them into your
+**boss** agent (Claude Code or Antigravity `agy`) that splits your task, dispatches **workers**
+(Claude Code or `agy`, each with the model and effort of a profile you configure) into their own git worktrees, reviews their changes, merges them into your
 working tree (uncommitted) and reports the final result.
 
 You only talk to the boss. If you care how each agent works, open your own zellij panes instead.
@@ -16,6 +16,10 @@ You only talk to the boss. If you care how each agent works, open your own zelli
 - **Agents stay interactive.** Workers keep their context, so review feedback lands on an agent
   that remembers what it did.
 - **You own the commit.** zag never commits; merged work sits uncommitted in your checkout.
+- **The boss can answer permission prompts for you.** Workers run in their CLI's auto permission
+  mode; when one still stops at a prompt, the boss reads it and approves it once, denies it, or
+  hands it to you (`approvals = "boss"`, the default), or leaves every prompt to you
+  (`approvals = "user"`). zag only ever picks "yes, this once" or cancel, never an "always allow".
 
 ## How it works
 
@@ -33,7 +37,8 @@ You only talk to the boss. If you care how each agent works, open your own zelli
 - **worker → boss:** before ending each turn a worker writes `.zag-report.md` in its worktree
   (`done` or `ask` on the first line). When the plugin sees the worker stop, it tells the boss.
 - **stuck workers:** if a worker is blocked on a confirmation prompt, errors or exits, the
-  plugin tells the boss.
+  plugin tells the boss. For a prompt the boss runs `zag screen` to see it, then `zag approve`
+  or `zag deny`, or asks you to answer it in the workers tab.
 - **boss → worker:** `zag send`; the plugin types it in once the worker is idle.
 - **review & merge:** the boss runs `zag diff`, then `zag merge` (3-way-applies the change to your
   checkout, uncommitted, alongside your own uncommitted work; your index is left alone, and on a
@@ -55,20 +60,79 @@ read pane state, receive `zag` commands, and type into agent panes.
 
 | Command | |
 |---|---|
-| `zag` | open the boss tab for the current repo (starts a zellij session if you are not in one) |
-| `zag new <name> --agent claude\|agy "<task>"` | start a worker (the boss does this) |
+| `zag [up] [-p <profile>] [--agent A] [--model M] [--effort E] [--no-focus]` | open the boss tab for the current repo (starts a zellij session if you are not in one); a second boss in the same session is named `boss-<repo>` |
+| `zag new <name> [-p <profile>] [--agent A] [--model M] [--effort E] [--base <ref>] "<task>"` | start a worker (the boss does this) |
 | `zag send --to <name> "<message>"` | message an agent; delivered when it is idle |
-| `zag ls` | agents and their live status |
+| `zag ls` | agents, the profile / agent / model / effort each runs, and their live status |
+| `zag profiles` | the profiles after merging the config files, with where each came from |
+| `zag config init [--project]` | write the built-in defaults to the user config (or the repo's `.zag/config.toml`) to edit |
 | `zag diff <name>` | a worker's whole change since dispatch, including new files |
 | `zag merge <name>` | apply a worker's change to your checkout, uncommitted |
 | `zag rm <name> [--force]` | close a worker, delete its worktree and branch |
+| `zag screen <name> [--full]` | print what an agent's pane shows now (`--full`: with scrollback) |
+| `zag approve <name> "<fragment>"` | approve a worker's confirmation prompt once (types `1`), only if the plugin sees it blocked, the screen shows a claude / agy prompt, and that prompt contains `<fragment>` |
+| `zag deny <name> ["<message>"]` | cancel a worker's confirmation prompt (Esc), then queue the message for it |
+
+## Configuration
+
+A **profile** names an agent CLI (`claude` or `agy`) and, optionally, a model, an effort, extra
+launch arguments and a note for the boss on what to use it for. The boss starts with the `boss`
+profile; `zag new` uses `-p <profile>`, else the `worker` profile.
+
+```toml
+boss = "claude"      # profile the boss runs with
+worker = "claude"    # profile for `zag new` without -p
+approvals = "boss"   # who answers workers' permission prompts: "boss" (may hand one to you) | "user"
+
+[profiles.opus]
+agent = "claude"     # claude | agy
+model = "opus"       # optional: --model; left out, the CLI's own default
+effort = "high"      # optional: --effort; left out, the CLI's own default
+args = []            # optional: extra launch arguments, appended as they are
+use_for = "..."      # optional: shown to the boss
+```
+
+Layers, later ones override earlier ones: built-in defaults (`src/default-config.toml`) <
+`~/.config/zag/config.toml` (`$XDG_CONFIG_HOME`) < `<main checkout>/.zag/config.toml` <
+command-line flags. A `[profiles.X]` in a later layer with no `agent` or the same agent overrides
+field by field (`args` as a whole, `""` clears a field); with another agent it replaces the
+profile. On the command line, `--agent` / `--model` / `--effort` override single fields of the
+chosen profile; an `--agent` that changes the agent drops the profile's model, effort and args,
+and `--model ""` passes no `--model`.
+
+The built-in defaults pass no model flags (`claude` and `agy` profiles: your CLIs' own defaults)
+and add `opus`, `sonnet` (claude) and `carbon`, `neon`, `hydrogen` (agy). zag does not check model
+or effort names. Models and efforts are set only by launch flags: `/model` and `/effort` inside a
+session rewrite the CLI's global settings, which parallel agents would fight over.
+
+### Several models on one task
+
+Each worker has its own profile, so one task can run on several models at once. The boss sees
+every profile's `use_for` and picks; you can also ask for it directly, e.g. "have `carbon` and
+`neon --effort low` both try this, merge the better one". Typical patterns: the same task to
+several profiles and keep the best diff; split a task by kind of work (a strong model designs,
+cheaper ones implement or test); one profile writes, another reviews (`zag diff` of the first,
+sent to the second as its task). A worker started with `--base zag/<other>` sees only that
+worker's commits, not its uncommitted changes.
 
 ## Layout on disk
 
 - `plugin/` — the zellij plugin (wasm); embedded in the `zag` binary and written to
   `~/.local/share/zag/zag-plugin.wasm` when used.
-- `~/.local/state/zag/<session>/panes/` — which pane is which agent, and each worker's worktree
-  and base commit (needed for diff/merge/rm).
+- `~/.local/state/zag/<session>/panes/` — which pane is which agent, its profile, and each worker's
+  worktree and base commit (needed for diff/merge/rm).
+- `~/.local/state/zag/<session>/prompts/<pane>/GEMINI.md` — zag's rules for an `agy` pane, loaded
+  into its system instructions via `--add-dir`; overwritten on launch and removed with the worker
+  by `zag rm` (nothing is written to `~/.gemini` or the repo).
+- `~/.config/zag/config.toml` — your config, if any; `zag config init` writes the defaults there.
+- `<main checkout>/.zag/config.toml` — the repo's config, if any; `zag config init --project`
+  writes it and `.zag/.gitignore` (`*`), touching no file the repo already has. zag never creates
+  `.zag/` otherwise.
 
-The only agent-specific flag zag passes: `agy --settings '{"trustedWorkspaces":[<worktree>]}'`,
-which trusts the new worktree for that session only (nothing is saved).
+Agent flags zag passes besides the profile's: for `agy`, `--add-dir` is used in two ways—always
+pointing at `~/.local/state/zag/<session>/prompts/<pane>/` so agy loads `GEMINI.md` into its system
+instructions, and for workers also pointing at the main repo's `.git` common dir so `git` works
+inside the linked-worktree sandbox without exposing the main checkout. `--settings` grants
+session-only `trustedWorkspaces` for those directories (nothing is saved), and for an agy boss also
+sets `permissions.allow` for `command(zag)` and `command(<zag path>)` so `zag` can run outside the
+sandbox without a confirmation prompt.

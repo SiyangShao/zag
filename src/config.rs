@@ -1,0 +1,558 @@
+//! Profiles: which agent CLI an agent runs, and with what model, effort and extra arguments.
+//!
+//! Layers, later ones override earlier ones: the built-in defaults (src/default-config.toml) <
+//! the user's `$XDG_CONFIG_HOME/zag/config.toml` < the repo's `<main checkout>/.zag/config.toml`
+//! < command-line flags. zag never checks model or effort names: models change too fast, and the
+//! CLIs say what they accept.
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT: &str = include_str!("default-config.toml");
+pub const AGENTS: &[&str] = &["claude", "agy"];
+/// Who answers workers' confirmation prompts: the boss (it may also hand one to the user), or only
+/// the user.
+pub const APPROVALS: &[&str] = &["boss", "user"];
+const BUILTIN: &str = "built-in";
+
+/// One layer as written. `None` means "not set here"; `Some("")` clears the field.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    boss: Option<String>,
+    worker: Option<String>,
+    approvals: Option<String>,
+    #[serde(default)]
+    profiles: BTreeMap<String, RawProfile>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawProfile {
+    agent: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    args: Option<Vec<String>>,
+    use_for: Option<String>,
+}
+
+/// A resolved profile: what `zag _run` needs to start the agent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    pub agent: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub use_for: Option<String>,
+    /// The layers that defined it, earliest first.
+    #[serde(skip)]
+    pub sources: Vec<String>,
+}
+
+impl Profile {
+    /// `neon(agy gemini-4-neon/high)`, for `zag ls` and messages.
+    pub fn label(&self) -> String {
+        let mut s = format!("{}({}", self.name, self.agent);
+        if let Some(m) = &self.model {
+            s.push(' ');
+            s.push_str(m);
+        }
+        if let Some(e) = &self.effort {
+            s.push_str(if self.model.is_some() { "/" } else { " effort=" });
+            s.push_str(e);
+        }
+        s.push(')');
+        s
+    }
+
+    /// `--model M --effort E <args...>`, each only if set. Same flags for claude and agy.
+    pub fn launch_args(&self) -> Vec<String> {
+        let mut v = vec![];
+        if let Some(m) = &self.model {
+            v.extend(["--model".to_string(), m.clone()]);
+        }
+        if let Some(e) = &self.effort {
+            v.extend(["--effort".to_string(), e.clone()]);
+        }
+        v.extend(self.args.iter().cloned());
+        v
+    }
+}
+
+/// How the CR-reply signature reads for an agent.
+pub fn signature(agent: &str) -> &'static str {
+    if agent == "agy" { "gemini" } else { "claude" }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub boss: String,
+    pub worker: String,
+    /// One of `APPROVALS`.
+    pub approvals: String,
+    pub profiles: BTreeMap<String, Profile>,
+    /// Every layer looked at, built-in first, with whether it exists.
+    pub layers: Vec<(String, bool)>,
+}
+
+/// Command-line overrides for picking a profile.
+#[derive(Debug, Clone, Default)]
+pub struct Overrides {
+    pub profile: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+fn non_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+fn check_agent(agent: &str, what: &str) -> Result<()> {
+    if !AGENTS.contains(&agent) {
+        bail!("{what}: unknown agent {agent:?} (expected one of: {})", AGENTS.join(", "));
+    }
+    Ok(())
+}
+
+/// `$XDG_CONFIG_HOME/zag/config.toml`, else `~/.config/zag/config.toml`.
+pub fn user_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("zag").join("config.toml"))
+}
+
+/// The main checkout of the repo `dir` is in, also from inside a linked worktree.
+pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
+        out.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end()))
+    };
+    let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    if common.file_name().is_some_and(|n| n == ".git") {
+        return common.parent().map(Path::to_path_buf);
+    }
+    // A submodule or a separate git dir: the common dir is not inside the checkout.
+    git(&["rev-parse", "--show-toplevel"])
+}
+
+pub fn project_path(main: &Path) -> PathBuf {
+    main.join(".zag").join("config.toml")
+}
+
+impl Config {
+    /// Built-in defaults, then the user's and the repo's config files (for the repo `dir` is in).
+    pub fn load(dir: &Path) -> Result<Config> {
+        let mut paths = vec![];
+        paths.extend(user_path());
+        paths.extend(main_checkout(dir).map(|m| project_path(&m)));
+        let mut layers = vec![(BUILTIN.to_string(), Some(DEFAULT.to_string()))];
+        for p in paths {
+            let text = match std::fs::read_to_string(&p) {
+                Ok(t) => Some(t),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e).with_context(|| format!("reading {}", p.display())),
+            };
+            layers.push((p.display().to_string(), text));
+        }
+        Config::from_layers(&layers)
+    }
+
+    /// Merge layers given as (source, TOML text or None if absent), earliest first.
+    pub fn from_layers(layers: &[(String, Option<String>)]) -> Result<Config> {
+        let mut c = Config {
+            boss: String::new(),
+            worker: String::new(),
+            approvals: String::new(),
+            profiles: BTreeMap::new(),
+            layers: vec![],
+        };
+        let mut boss_src = String::new();
+        let mut worker_src = String::new();
+        for (source, text) in layers {
+            c.layers.push((source.clone(), text.is_some()));
+            let Some(text) = text else { continue };
+            let raw: RawConfig = toml::from_str(text).with_context(|| format!("parsing {source}"))?;
+            if let Some(b) = raw.boss {
+                c.boss = b;
+                boss_src = source.clone();
+            }
+            if let Some(w) = raw.worker {
+                c.worker = w;
+                worker_src = source.clone();
+            }
+            if let Some(a) = raw.approvals {
+                if !APPROVALS.contains(&a.as_str()) {
+                    bail!("approvals = {a:?} in {source}: expected one of: {}", APPROVALS.join(", "));
+                }
+                c.approvals = a;
+            }
+            for (name, rp) in raw.profiles {
+                c.merge_profile(&name, rp, source)?;
+            }
+        }
+        for (key, name, src) in [("boss", &c.boss, &boss_src), ("worker", &c.worker, &worker_src)] {
+            if !c.profiles.contains_key(name) {
+                bail!("{key} = {name:?} (set in {src}): {}", c.unknown(name));
+            }
+        }
+        Ok(c)
+    }
+
+    fn merge_profile(&mut self, name: &str, rp: RawProfile, source: &str) -> Result<()> {
+        let what = format!("[profiles.{name}] in {source}");
+        if let Some(a) = &rp.agent {
+            check_agent(a, &what)?;
+        }
+        let p = match self.profiles.get_mut(name) {
+            // Same agent (or unsaid): field by field.
+            Some(p) if rp.agent.as_ref().is_none_or(|a| *a == p.agent) => {
+                p.sources.push(source.to_string());
+                p
+            }
+            // A new profile, or another agent: nothing carries over.
+            _ => {
+                let agent = rp.agent.clone().with_context(|| format!("{what}: no agent (claude or agy)"))?;
+                let p = Profile { name: name.to_string(), agent, sources: vec![source.to_string()], ..Default::default() };
+                self.profiles.insert(name.to_string(), p);
+                self.profiles.get_mut(name).unwrap()
+            }
+        };
+        if let Some(m) = rp.model {
+            p.model = non_empty(m);
+        }
+        if let Some(e) = rp.effort {
+            p.effort = non_empty(e);
+        }
+        if let Some(a) = rp.args {
+            p.args = a;
+        }
+        if let Some(u) = rp.use_for {
+            p.use_for = non_empty(u);
+        }
+        Ok(())
+    }
+
+    fn unknown(&self, name: &str) -> String {
+        let names: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
+        format!("no profile named {name:?} (available: {})", names.join(", "))
+    }
+
+    pub fn get(&self, name: &str) -> Result<&Profile> {
+        self.profiles.get(name).with_context(|| self.unknown(name))
+    }
+
+    /// The profile to start an agent with: `-p`, else the default (`self.boss` / `self.worker`,
+    /// passed in), then `--agent` / `--model` / `--effort` on top.
+    pub fn resolve(&self, default: &str, o: &Overrides) -> Result<Profile> {
+        if let Some(a) = &o.agent {
+            check_agent(a, "--agent")?;
+        }
+        let mut p = match (&o.profile, &o.agent) {
+            (Some(name), _) => self.get(name)?.clone(),
+            (None, Some(agent)) if *agent != self.get(default)?.agent => {
+                // Only the agent was asked for: its CLI's own defaults, not another agent's model.
+                Profile { name: agent.clone(), agent: agent.clone(), ..Default::default() }
+            }
+            (None, _) => self.get(default)?.clone(),
+        };
+        let mut changed = false;
+        if let Some(a) = &o.agent
+            && *a != p.agent
+        {
+            // Model names and flags of one CLI mean nothing to another.
+            p = Profile { name: p.name, agent: a.clone(), sources: p.sources, ..Default::default() };
+            changed = true;
+        }
+        if let Some(m) = &o.model {
+            p.model = non_empty(m.clone());
+            changed = true;
+        }
+        if let Some(e) = &o.effort {
+            p.effort = non_empty(e.clone());
+            changed = true;
+        }
+        if changed {
+            p.sources.push("command line".into());
+        }
+        Ok(p)
+    }
+
+    /// `zag profiles`.
+    pub fn describe(&self) -> String {
+        let mut out = String::from("config:\n");
+        for (src, exists) in &self.layers {
+            out.push_str(&format!("  {src}{}\n", if *exists { "" } else { " (not found)" }));
+        }
+        out.push_str(&format!("boss: {}    worker (default for `zag new`): {}\n", self.boss, self.worker));
+        out.push_str(&format!("approvals (who answers workers' confirmation prompts): {}\n\n", self.approvals));
+        for p in self.profiles.values() {
+            let mut marks = vec![];
+            if p.name == self.boss {
+                marks.push("boss");
+            }
+            if p.name == self.worker {
+                marks.push("worker");
+            }
+            let marks = if marks.is_empty() { String::new() } else { format!("  [default {}]", marks.join(", ")) };
+            out.push_str(&format!(
+                "{:<12} {:<7} model={:<20} effort={:<8}{marks}\n",
+                p.name,
+                p.agent,
+                p.model.as_deref().unwrap_or("-"),
+                p.effort.as_deref().unwrap_or("-"),
+            ));
+            if !p.args.is_empty() {
+                out.push_str(&format!("    args: {}\n", shell_words(&p.args)));
+            }
+            if let Some(u) = &p.use_for {
+                out.push_str(&format!("    use for: {u}\n"));
+            }
+            out.push_str(&format!("    from: {}\n", p.sources.join(", ")));
+        }
+        out
+    }
+
+    /// The profile table for the boss prompt (markdown).
+    pub fn worker_table(&self) -> String {
+        let mut out = String::from("| profile | agent | model | effort | 用途 |\n|---|---|---|---|---|\n");
+        for p in self.profiles.values() {
+            let name = if p.name == self.worker { format!("`{}`（默认）", p.name) } else { format!("`{}`", p.name) };
+            out.push_str(&format!(
+                "| {name} | {} | {} | {} | {} |\n",
+                p.agent,
+                p.model.as_deref().unwrap_or("（CLI 默认）"),
+                p.effort.as_deref().unwrap_or("（CLI 默认）"),
+                p.use_for.as_deref().unwrap_or("").replace('|', "\\|"),
+            ));
+        }
+        out
+    }
+}
+
+fn shell_words(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_=./:,@+".contains(c)) {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `zag config init [--project]`: write the built-in defaults where they can be edited.
+/// Never overwrites anything.
+pub fn init(project: bool) -> Result<()> {
+    use std::io::Write;
+    let path = if project {
+        let main = main_checkout(Path::new(".")).context("--project: not inside a git repo")?;
+        project_path(&main)
+    } else {
+        user_path().context("no HOME")?
+    };
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut f = match std::fs::File::options().write(true).create_new(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!("{} already exists; not touching it", path.display()),
+        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+    };
+    f.write_all(DEFAULT.as_bytes())?;
+    println!("wrote {}", path.display());
+    if project {
+        // Keep .zag/ out of git without touching the repo's own .gitignore.
+        let ignore = dir.join(".gitignore");
+        match std::fs::File::options().write(true).create_new(true).open(&ignore) {
+            Ok(mut f) => {
+                f.write_all(b"*\n")?;
+                println!("wrote {}", ignore.display());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating {}", ignore.display())),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layers(texts: &[&str]) -> Result<Config> {
+        let mut l = vec![(BUILTIN.to_string(), Some(DEFAULT.to_string()))];
+        for (i, t) in texts.iter().enumerate() {
+            l.push((format!("layer{i}"), Some(t.to_string())));
+        }
+        Config::from_layers(&l)
+    }
+
+    fn ov(profile: Option<&str>, agent: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Overrides {
+        let s = |x: Option<&str>| x.map(String::from);
+        Overrides { profile: s(profile), agent: s(agent), model: s(model), effort: s(effort) }
+    }
+
+    #[test]
+    fn builtin_defaults() {
+        let c = layers(&[]).unwrap();
+        assert_eq!((c.boss.as_str(), c.worker.as_str()), ("claude", "claude"));
+        assert_eq!(c.approvals, "boss");
+        let claude = c.get("claude").unwrap();
+        assert_eq!((claude.model.as_ref(), claude.effort.as_ref()), (None, None));
+        assert!(claude.launch_args().is_empty());
+        let neon = c.get("neon").unwrap();
+        assert_eq!(neon.label(), "neon(agy gemini-4-neon/high)");
+        assert_eq!(neon.launch_args(), ["--model", "gemini-4-neon", "--effort", "high"]);
+        assert_eq!(neon.sources, [BUILTIN]);
+        for n in ["claude", "agy", "opus", "sonnet", "carbon", "neon", "hydrogen"] {
+            assert!(c.get(n).unwrap().use_for.is_some(), "{n}");
+        }
+    }
+
+    #[test]
+    fn field_level_override_same_agent() {
+        let c = layers(&[
+            "[profiles.opus]\neffort = \"max\"\nargs = [\"--verbose\"]\n",
+            "[profiles.opus]\nagent = \"claude\"\nmodel = \"\"\nuse_for = \"x\"\n",
+        ])
+        .unwrap();
+        let p = c.get("opus").unwrap();
+        assert_eq!(p.model, None); // cleared
+        assert_eq!(p.effort.as_deref(), Some("max")); // kept from layer0
+        assert_eq!(p.args, ["--verbose"]);
+        assert_eq!(p.use_for.as_deref(), Some("x"));
+        assert_eq!(p.sources, [BUILTIN, "layer0", "layer1"]);
+    }
+
+    #[test]
+    fn args_replaced_whole() {
+        let c = layers(&["[profiles.x]\nagent = \"claude\"\nargs = [\"a\", \"b\"]\n", "[profiles.x]\nargs = [\"c\"]\n"]).unwrap();
+        assert_eq!(c.get("x").unwrap().args, ["c"]);
+        let c = layers(&["[profiles.x]\nagent = \"claude\"\nargs = [\"a\"]\n", "[profiles.x]\nargs = []\n"]).unwrap();
+        assert!(c.get("x").unwrap().args.is_empty());
+    }
+
+    #[test]
+    fn other_agent_replaces_whole() {
+        let c = layers(&["[profiles.opus]\nagent = \"agy\"\nmodel = \"gemini-x\"\n"]).unwrap();
+        let p = c.get("opus").unwrap();
+        assert_eq!(p.agent, "agy");
+        assert_eq!(p.model.as_deref(), Some("gemini-x"));
+        assert_eq!(p.effort, None); // not inherited from claude's opus
+        assert_eq!(p.use_for, None);
+        assert_eq!(p.sources, ["layer0"]);
+    }
+
+    #[test]
+    fn boss_worker_and_validation() {
+        let c = layers(&["boss = \"opus\"", "worker = \"neon\""]).unwrap();
+        assert_eq!((c.boss.as_str(), c.worker.as_str()), ("opus", "neon"));
+
+        let e = layers(&["worker = \"nope\""]).unwrap_err().to_string();
+        assert!(e.contains("nope") && e.contains("layer0") && e.contains("available: agy, carbon"), "{e}");
+        let e = format!("{:#}", layers(&["[profiles.x]\nagent = \"codex\"\n"]).unwrap_err());
+        assert!(e.contains("codex") && e.contains("[profiles.x] in layer0"), "{e}");
+        let e = format!("{:#}", layers(&["[profiles.x]\nmodel = \"m\"\n"]).unwrap_err());
+        assert!(e.contains("no agent"), "{e}");
+        let e = format!("{:#}", layers(&["boss = [1"]).unwrap_err());
+        assert!(e.contains("parsing layer0"), "{e}");
+        let e = format!("{:#}", layers(&["[profiles.x]\nagent = \"claude\"\nmodle = \"m\"\n"]).unwrap_err());
+        assert!(e.contains("modle"), "{e}");
+    }
+
+    #[test]
+    fn approvals() {
+        assert_eq!(layers(&["approvals = \"user\""]).unwrap().approvals, "user");
+        assert_eq!(layers(&["approvals = \"user\"", "boss = \"opus\""]).unwrap().approvals, "user");
+        let e = format!("{:#}", layers(&["approvals = \"auto\""]).unwrap_err());
+        assert!(e.contains("auto") && e.contains("layer0") && e.contains("boss, user"), "{e}");
+        assert!(layers(&["approvals = \"user\""]).unwrap().describe().contains("approvals (who answers workers' confirmation prompts): user"));
+    }
+
+    #[test]
+    fn missing_layers_are_skipped() {
+        let c = Config::from_layers(&[(BUILTIN.into(), Some(DEFAULT.into())), ("u".into(), None)]).unwrap();
+        assert_eq!(c.layers, [(BUILTIN.to_string(), true), ("u".to_string(), false)]);
+    }
+
+    #[test]
+    fn resolve_profile_flag() {
+        let c = layers(&[]).unwrap();
+        assert_eq!(c.resolve(&c.worker, &ov(Some("neon"), None, None, None)).unwrap(), *c.get("neon").unwrap());
+        let e = c.resolve(&c.worker, &ov(Some("nope"), None, None, None)).unwrap_err().to_string();
+        assert!(e.contains("nope") && e.contains("hydrogen"), "{e}");
+        // No flags: the default.
+        assert_eq!(c.resolve("opus", &ov(None, None, None, None)).unwrap(), *c.get("opus").unwrap());
+    }
+
+    #[test]
+    fn resolve_agent_only() {
+        let c = layers(&["worker = \"opus\""]).unwrap();
+        // Another agent than the default worker's: that agent with nothing else.
+        let p = c.resolve(&c.worker, &ov(None, Some("agy"), None, None)).unwrap();
+        assert_eq!((p.agent.as_str(), p.model.as_ref(), p.effort.as_ref()), ("agy", None, None));
+        assert!(p.args.is_empty());
+        // The default worker's own agent: the default worker.
+        let p = c.resolve(&c.worker, &ov(None, Some("claude"), None, None)).unwrap();
+        assert_eq!(p, *c.get("opus").unwrap());
+        assert!(c.resolve(&c.worker, &ov(None, Some("codex"), None, None)).is_err());
+    }
+
+    #[test]
+    fn resolve_single_overrides() {
+        let c = layers(&["[profiles.neon]\nargs = [\"--x\"]\n"]).unwrap();
+        // --agent that changes a -p profile's agent drops its model, effort and args.
+        let p = c.resolve(&c.worker, &ov(Some("neon"), Some("claude"), None, None)).unwrap();
+        assert_eq!((p.agent.as_str(), p.model.as_ref(), p.effort.as_ref()), ("claude", None, None));
+        assert!(p.args.is_empty());
+        // ...then --model / --effort apply on top.
+        let p = c.resolve(&c.worker, &ov(Some("neon"), Some("claude"), Some("sonnet"), Some("low"))).unwrap();
+        assert_eq!(p.launch_args(), ["--model", "sonnet", "--effort", "low"]);
+        // Same agent: nothing dropped.
+        let p = c.resolve(&c.worker, &ov(Some("neon"), Some("agy"), None, Some("low"))).unwrap();
+        assert_eq!(p.launch_args(), ["--model", "gemini-4-neon", "--effort", "low", "--x"]);
+        assert_eq!(p.sources.last().unwrap(), "command line");
+        // --model "" means no --model.
+        let p = c.resolve(&c.worker, &ov(Some("neon"), None, Some(""), None)).unwrap();
+        assert_eq!(p.launch_args(), ["--effort", "high", "--x"]);
+        assert_eq!(p.label(), "neon(agy effort=high)");
+    }
+
+    #[test]
+    fn profile_json_round_trip() {
+        let c = layers(&[]).unwrap();
+        let p = c.get("carbon").unwrap();
+        let back: Profile = serde_json::from_str(&serde_json::to_string(p).unwrap()).unwrap();
+        assert_eq!(Profile { sources: p.sources.clone(), ..back }, *p);
+    }
+
+    #[test]
+    fn main_checkout_from_linked_worktree() {
+        let dir = std::env::temp_dir().join(format!("zag-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |d: &Path, a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(d).args(a).output().unwrap().status.success());
+        git(&dir, &["init", "-q", "-b", "main"]);
+        git(&dir, &["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]);
+        let wt = dir.with_extension("wt");
+        let _ = std::fs::remove_dir_all(&wt);
+        git(&dir, &["worktree", "add", "-q", "--detach", &wt.display().to_string()]);
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        let main = dir.canonicalize().unwrap();
+        assert_eq!(main_checkout(&wt.join("sub")).map(|p| p.canonicalize().unwrap()), Some(main.clone()));
+        assert_eq!(main_checkout(&dir).map(|p| p.canonicalize().unwrap()), Some(main));
+        let _ = std::fs::remove_dir_all(&wt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
