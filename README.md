@@ -80,8 +80,8 @@ launch arguments and a note for the boss on what to use it for. The boss starts 
 profile; `zag new` uses `-p <profile>`, else the `worker` profile.
 
 ```toml
-boss = "claude"      # profile the boss runs with
-worker = "claude"    # profile for `zag new` without -p
+boss = "opus"        # profile the boss runs with
+worker = "helium"    # profile for `zag new` without -p
 approvals = "boss"   # who answers workers' permission prompts: "boss" (may hand one to you) | "user"
 
 [profiles.opus]
@@ -100,8 +100,10 @@ profile. On the command line, `--agent` / `--model` / `--effort` override single
 chosen profile; an `--agent` that changes the agent drops the profile's model, effort and args,
 and `--model ""` passes no `--model`.
 
-The built-in defaults pass no model flags (`claude` and `agy` profiles: your CLIs' own defaults)
-and add `opus`, `sonnet` (claude) and `carbon`, `neon`, `hydrogen` (agy). zag does not check model
+The built-in defaults run the boss on `opus` and workers on `helium`. The `claude` and `agy`
+profiles pass no model flags (your CLIs' own defaults); `opus` (claude) implements and reviews,
+`carbon` and `neon` (agy) brainstorm across files and verify, `helium` (agy) executes. By price:
+carbon > opus > neon > helium. zag does not check model
 or effort names. Models and efforts are set only by launch flags: `/model` and `/effort` inside a
 session rewrite the CLI's global settings, which parallel agents would fight over.
 

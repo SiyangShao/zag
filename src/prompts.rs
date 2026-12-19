@@ -169,7 +169,7 @@ mod tests {
         let cfg = Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))]).unwrap();
         let b = boss("zag", "agy", Ok(&cfg));
         assert!(b.contains("// gemini: <你的回复>") && !b.contains("{sign}"), "{b}");
-        assert!(b.contains("| `claude`（默认） | claude | （CLI 默认） |"), "{b}");
+        assert!(b.contains("| `helium`（默认） | agy | gemini-4-helium | medium |"), "{b}");
         assert!(b.contains("| `neon` | agy | gemini-4-neon | high |"), "{b}");
         assert!(b.contains("BypassSandbox: true"), "{b}");
         assert!(b.contains("GEMINI.md") && !b.contains("淡忘"), "{b}");

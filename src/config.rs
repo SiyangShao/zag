@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn builtin_defaults() {
         let c = layers(&[]).unwrap();
-        assert_eq!((c.boss.as_str(), c.worker.as_str()), ("claude", "claude"));
+        assert_eq!((c.boss.as_str(), c.worker.as_str()), ("opus", "helium"));
         assert_eq!(c.approvals, "boss");
         let claude = c.get("claude").unwrap();
         assert_eq!((claude.model.as_ref(), claude.effort.as_ref()), (None, None));
@@ -415,7 +415,7 @@ mod tests {
         assert_eq!(neon.label(), "neon(agy gemini-4-neon/high)");
         assert_eq!(neon.launch_args(), ["--model", "gemini-4-neon", "--effort", "high"]);
         assert_eq!(neon.sources, [BUILTIN]);
-        for n in ["claude", "agy", "opus", "sonnet", "carbon", "neon", "hydrogen"] {
+        for n in ["claude", "agy", "opus", "carbon", "neon", "helium"] {
             assert!(c.get(n).unwrap().use_for.is_some(), "{n}");
         }
     }
@@ -491,7 +491,7 @@ mod tests {
         let c = layers(&[]).unwrap();
         assert_eq!(c.resolve(&c.worker, &ov(Some("neon"), None, None, None)).unwrap(), *c.get("neon").unwrap());
         let e = c.resolve(&c.worker, &ov(Some("nope"), None, None, None)).unwrap_err().to_string();
-        assert!(e.contains("nope") && e.contains("hydrogen"), "{e}");
+        assert!(e.contains("nope") && e.contains("helium"), "{e}");
         // No flags: the default.
         assert_eq!(c.resolve("opus", &ov(None, None, None, None)).unwrap(), *c.get("opus").unwrap());
     }

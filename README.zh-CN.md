@@ -74,8 +74,8 @@ zag 第一次加载插件时，zellij 会在一个浮动窗口里请你授权：
 和给 boss 看的用途说明。boss 用 `boss` 指定的 profile 启动；`zag new` 用 `-p <profile>`，不写就用 `worker` 指定的。
 
 ```toml
-boss = "claude"      # boss 用的 profile
-worker = "claude"    # zag new 不写 -p 时用的 profile
+boss = "opus"        # boss 用的 profile
+worker = "helium"    # zag new 不写 -p 时用的 profile
 approvals = "boss"   # worker 的权限确认框谁来回答："boss"（拿不准时交给你）| "user"
 
 [profiles.opus]
@@ -91,8 +91,9 @@ use_for = "..."      # 可选：给 boss 看的用途说明
 （`args` 整体替换，写 `""` 清空该字段）；agent 不同则整体替换。命令行上，`--agent` / `--model` / `--effort`
 在选中的 profile 上单项覆盖；`--agent` 改变了 agent 时丢弃 profile 的模型、强度和额外参数；`--model ""` 表示不传 `--model`。
 
-内置默认不传任何模型参数（`claude`、`agy` 两个 profile 用你的 CLI 自己的默认），另有 `opus`、`sonnet`（claude）
-和 `carbon`、`neon`、`hydrogen`（agy）。zag 不校验模型名和强度。模型和强度只通过启动参数设置：在会话里用
+内置默认 boss 用 `opus`，worker 用 `helium`。`claude`、`agy` 两个 profile 不传模型参数（用你的 CLI 自己的默认）；
+`opus`（claude）做实现和审查，`carbon`、`neon`（agy）做跨文件 brainstorm 和核实，`helium`（agy）做执行。
+价格：carbon > opus > neon > helium。zag 不校验模型名和强度。模型和强度只通过启动参数设置：在会话里用
 `/model`、`/effort` 会改写 CLI 的全局设置，并行的 agent 会互相覆盖。
 
 ### 同一任务用多个模型

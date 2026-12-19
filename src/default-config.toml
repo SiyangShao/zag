@@ -10,8 +10,8 @@
 #
 # zag does not check model or effort names; they are passed to the CLI as they are.
 
-boss = "claude"      # profile the boss runs with
-worker = "claude"    # profile for `zag new` without -p
+boss = "opus"        # profile the boss runs with
+worker = "helium"    # profile for `zag new` without -p
 
 # Who answers a worker's permission prompt ("Do you want to proceed?") when its CLI asks:
 #   "boss": the boss looks at it and approves once, denies, or hands it to you;
@@ -34,32 +34,28 @@ use_for = "用户 claude CLI 的默认模型和强度"
 agent = "agy"
 use_for = "用户 agy CLI 的默认模型和强度"
 
+# Price, high to low: carbon > opus > neon > helium.
+
 [profiles.opus]
 agent = "claude"
 model = "opus"
 effort = "high"
-use_for = "拆任务和规划、架构设计、疑难 bug 定位、高风险修改、审查把关"
-
-[profiles.sonnet]
-agent = "claude"
-model = "sonnet"
-effort = "medium"
-use_for = "边界清楚的常规实现、局部修改、重构、按现有模式补测试"
+use_for = "实现和审查把关（价格第二高：carbon > opus > neon > helium）"
 
 [profiles.carbon]
 agent = "agy"
 model = "gemini-4-carbon"
 effort = "high"
-use_for = "架构/设计评审、并发/状态机/安全问题深挖、和 claude 做异构交叉审查或竞赛；不适合简单机械改动"
+use_for = "跨文件 brainstorm、方案/事实核实（最贵：carbon > opus > neon > helium）"
 
 [profiles.neon]
 agent = "agy"
 model = "gemini-4-neon"
 effort = "high"
-use_for = "跨多文件功能开发、大上下文代码走读、带编译测试闭环的重构、外部文档/API 核实"
+use_for = "跨文件 brainstorm、方案/事实核实（价格第三：carbon > opus > neon > helium）"
 
-[profiles.hydrogen]
+[profiles.helium]
 agent = "agy"
-model = "gemini-4-hydrogen"
+model = "gemini-4-helium"
 effort = "medium"
-use_for = "可并行的独立小任务、机械性批量修改、快速原型（快、省配额）"
+use_for = "执行：按明确指令落地改动、批量/机械修改、并行小任务（最便宜）"
