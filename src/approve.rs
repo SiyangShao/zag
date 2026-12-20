@@ -81,7 +81,7 @@ pub fn find_prompt(screen: &str, agent: &str) -> Result<Prompt, String> {
     if !matches!(agent, "claude" | "agy") {
         return Err(format!("zag does not know the confirmation prompts of {agent:?}"));
     }
-    let Some(o1) = lines.iter().rposition(|l| yes(l)) else {
+    let Some(o1) = lines.iter().rposition(yes) else {
         return Err(format!("no {agent} confirmation prompt on the screen (no option \"1. Yes\")"));
     };
     let tail: Vec<&str> = lines[o1 + 1..].iter().copied().filter(|l| !l.trim().is_empty()).collect();
