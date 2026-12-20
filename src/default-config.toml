@@ -19,14 +19,26 @@ worker = "helium"    # profile for `zag new` without -p
 # zag only ever picks "yes, this once" or cancel, never an "always allow" option.
 approvals = "boss"
 
-# How `zag new` fills a worker's worktree:
-#   "auto": a copy-on-write clone of the checkout (reflink on Linux, e.g. Btrfs or XFS; clonefile
-#           on APFS), so the worker starts with warm build caches; tracked files are then reset to
-#           the base commit and untracked files removed. Where the filesystem cannot clone, a plain
-#           checkout. Everything gitignored comes along as it is at that moment, local config
-#           such as .env included: if that is not wanted, use "off";
-#   "off":  always a plain checkout (nothing gitignored).
+# `zag new` always makes a plain `git worktree add` at the base commit. Then:
+#   "auto": where the filesystem can clone (reflink on Linux, e.g. Btrfs or XFS; clonefile on
+#           APFS), it also copies in, as copy-on-write clones with their mtimes, the checkout's
+#           gitignored files and directories (what `git ls-files -o -i --directory` lists: build
+#           output, dependency dirs, local tool config, ...) that the base commit's own ignore
+#           rules ignore too and that clone_exclude does not name. Tracked files the checkout has
+#           unchanged from the base get the checkout's mtimes, so builds start warm. Where the
+#           filesystem cannot clone, nothing is copied; the worker starts all the same;
+#   "off":  nothing is copied.
 clone = "auto"
+
+# Gitignored entries "auto" never copies, matched as .gitignore patterns are: a pattern without
+# "/" matches any path component (".env" also takes sub/.env, "local" all of x/local/); one with
+# "/" is anchored at the repo root and matches the path or a directory above it ("a/local" takes
+# a/local/secret.json). A trailing "/" is dropped; only * and ? are special, and neither matches
+# "/". A later config layer replaces this list whole; [] excludes nothing.
+# Patterns only see the entries `git ls-files -o -i --directory` lists: a directory that is
+# ignored as a whole (say local/) is one entry, so "local/.env" cannot pick out the file inside
+# it: exclude "local" (all of it), or set clone = "off".
+clone_exclude = [".env", ".env.*", "*.pem", "*.key", "*.tfstate", "*.tfstate.*"]
 
 # [profiles.NAME]
 # agent = "claude"   # claude | agy

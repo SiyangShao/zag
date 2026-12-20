@@ -4,7 +4,10 @@ use crate::config::{Config, Profile};
 use crate::store::Store;
 use crate::{plugin, prompts, zellij};
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -242,21 +245,9 @@ pub fn new(store: &Store, session: &str, me: &str, name: &str, profile: &Profile
     let wt_s = wt.display().to_string();
     let base_sha = git(&top, &["rev-parse", base])?;
     let branch = format!("zag/{name}");
-    let cloned = if Config::load(&top)?.clone == "off" {
-        git(&top, &["worktree", "add", "-b", &branch, &wt_s, &base_sha])?;
-        false
-    } else {
-        git(&top, &["worktree", "add", "--no-checkout", "-b", &branch, &wt_s, &base_sha])?;
-        match clone_checkout(&top, &wt, cow_copy) {
-            Ok(cloned) => cloned,
-            Err(e) => {
-                // Nothing is in it yet: take it away, so the same name can be tried again.
-                let _ = git(&top, &["worktree", "remove", "--force", &wt_s]);
-                let _ = git(&top, &["branch", "-D", &branch]);
-                return Err(e);
-            }
-        }
-    };
+    let cfg = Config::load(&top)?;
+    git(&top, &["worktree", "add", "-b", &branch, &wt_s, &base_sha])?;
+    let seeded = if cfg.clone == "off" { String::new() } else { seed_caches(&top, &wt, &base_sha, &cfg.clone_exclude, cow_copy) };
     // Only now drop the dead pane's record: if the worktree could not be made (its old worktree or
     // branch is still there), the record is what `zag merge` / `zag rm` need to deal with them.
     if let Some(key) = stale {
@@ -277,65 +268,282 @@ pub fn new(store: &Store, session: &str, me: &str, name: &str, profile: &Profile
         Some(sib) => zellij::new_pane_stacked(session, &sib, name, &wt_s, &cmd)?,
         None => zellij::new_tab_pane(session, &format!("zag-workers:{repo}"), name, &wt_s, &cmd)?,
     };
-    let how = if cloned { format!(" (CoW clone of {top_s}, gitignored files included)") } else { String::new() };
-    println!("{name}: {} worker in {key}, worktree {wt_s}{how}", profile.label());
+    println!("{name}: {} worker in {key}, worktree {wt_s}{seeded}", profile.label());
     Ok(())
 }
 
-/// Fill `wt`, a worktree just added with `--no-checkout`, from the checkout `top`: copy every
-/// top-level entry but `.git` with `copy` (a copy-on-write clone, keeping mtimes), then make the
-/// tracked files the worktree's HEAD and drop untracked files that are not ignored. What is left
-/// of `top` is its gitignored files, build caches among them, with their mtimes, so builds in `wt`
-/// start warm. Submodules are left empty, as a plain checkout leaves them. If `copy` fails, falls
-/// back to a plain checkout. Returns whether it cloned.
-fn clone_checkout(top: &Path, wt: &Path, copy: impl Fn(&Path, &Path) -> Result<()>) -> Result<bool> {
-    let copied = (|| -> Result<()> {
-        let mut entries = vec![];
-        for entry in std::fs::read_dir(top)? {
-            let entry = entry?;
-            if entry.file_name() != ".git" {
-                entries.push((entry.file_type()?.is_dir(), entry.file_name()));
+/// `git` output split at NULs (from `-z`), empty pieces dropped.
+fn nul_split(out: &[u8]) -> impl Iterator<Item = &[u8]> {
+    out.split(|&b| b == 0).filter(|s| !s.is_empty())
+}
+
+fn rel_path(rel: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(rel))
+}
+
+/// Give `wt` the gitignored files of the checkout `top` (build caches, dependencies), copied with
+/// `copy` (a copy-on-write clone, keeping mtimes), then give its tracked files that are the same
+/// as in `top` the mtimes they have there, so builds in `wt` find their caches as fresh as in
+/// `top`. `wt` is a plain worktree just checked out at `base_sha`. Best-effort: anything that goes
+/// wrong is a warning, never a failure. Returns a note for `zag new`'s output, or "".
+fn seed_caches(top: &Path, wt: &Path, base_sha: &str, exclude: &[String], copy: impl Fn(&Path, &Path) -> Result<()>) -> String {
+    let copied = match copy_ignored(top, wt, exclude, &copy) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("zag: warning: build caches not copied: {e:#}");
+            return String::new();
+        }
+    };
+    if copied == 0 {
+        return String::new();
+    }
+    if let Err(e) = carry_mtimes(top, wt, base_sha) {
+        eprintln!("zag: warning: build caches copied, but tracked files keep fresh mtimes (builds may redo work): {e:#}");
+    }
+    format!(" (build caches: {copied} {} CoW-cloned)", if copied == 1 { "entry" } else { "entries" })
+}
+
+/// Copy what `git ls-files -o -i --directory` lists in `top`, minus `exclude` and what `wt`'s own
+/// ignore rules do not ignore, into `wt`. Returns how many entries were copied.
+fn copy_ignored(top: &Path, wt: &Path, exclude: &[String], copy: &impl Fn(&Path, &Path) -> Result<()>) -> Result<usize> {
+    let listed = git_bytes(top, &["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"])?;
+    let tracked_out = git_bytes(wt, &["ls-files", "-z"])?;
+    let tracked: HashSet<&[u8]> = nul_split(&tracked_out).collect();
+    let tracked_dirs: HashSet<&[u8]> = tracked.iter().flat_map(|p| dir_prefixes(p)).collect();
+    // (path without the trailing `/`, whether it is a directory)
+    let mut entries: Vec<(&[u8], bool)> = vec![];
+    for e in nul_split(&listed) {
+        let (rel, dir) = match e.strip_suffix(b"/") {
+            Some(r) => (r, true),
+            None => (e, false),
+        };
+        // Before check-ignore, which dies on a path beyond a symlink or inside a submodule.
+        if !rel.is_empty() && !crate::config::excluded(exclude, rel) && slot_free(wt, rel, &tracked, &tracked_dirs) {
+            entries.push((rel, dir));
+        }
+    }
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    // Only what the base ignores too: the checkout's .gitignore may have uncommitted rules, or the
+    // base may be older. Anything else would show up in the worktree as untracked, and in its diff.
+    // A directory goes with its `/`: `target/` does not match a `target` that is not there.
+    // Each path goes with a leading `./`, or a name starting with `:` would be pathspec magic.
+    let mut input = vec![];
+    for (rel, dir) in &entries {
+        input.extend_from_slice(b"./");
+        input.extend_from_slice(rel);
+        if *dir {
+            input.push(b'/');
+        }
+        input.push(0);
+    }
+    let ignored_out = check_ignore(wt, input)?;
+    let ignored: HashSet<&[u8]> = nul_split(&ignored_out).map(|p| p.strip_prefix(b"./").unwrap_or(p)).collect();
+    entries.retain(|(rel, dir)| {
+        let key = if *dir { [*rel, b"/"].concat() } else { rel.to_vec() };
+        ignored.contains(key.as_slice())
+    });
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    // A non-empty tracked file: where cloning is not supported, finding out on one small file is
+    // quick, and an empty file may "clone" even where nothing else can.
+    let top_tracked = git_bytes(top, &["ls-files", "-z"])?;
+    let probe = nul_split(&top_tracked).map(|p| top.join(rel_path(p))).find(|p| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+    });
+    if let Some(src) = probe {
+        let dst = wt.join(format!(".zag-cow-probe-{}", std::process::id()));
+        let res = copy(&src, &dst);
+        let _ = std::fs::remove_file(&dst);
+        if let Err(e) = res {
+            eprintln!("zag: no CoW clone on this filesystem ({e:#}); worker starts without build caches");
+            return Ok(0);
+        }
+    }
+
+    let mut copied = 0;
+    for (rel, _) in entries {
+        let rel = rel_path(rel);
+        let dst = wt.join(rel);
+        // Missing ancestors, deepest first: to take away again if this entry fails.
+        let mut created = vec![];
+        let mut a = dst.parent().unwrap_or(wt);
+        while a != wt && matches!(std::fs::symlink_metadata(a), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            created.push(a.to_path_buf());
+            a = a.parent().unwrap_or(wt);
+        }
+        let res = (|| {
+            if let Some(d) = created.first() {
+                std::fs::create_dir_all(d)?;
+            }
+            copy(&top.join(rel), &dst)
+        })();
+        match res {
+            Ok(()) => copied += 1,
+            Err(e) => {
+                // `dst` was not there before (slot_free): whatever is there now is this copy's.
+                if let Ok(m) = std::fs::symlink_metadata(&dst) {
+                    if m.is_dir() {
+                        make_writable(&dst);
+                        let _ = std::fs::remove_dir_all(&dst);
+                    } else {
+                        let _ = std::fs::remove_file(&dst);
+                    }
+                }
+                for d in &created {
+                    let _ = std::fs::remove_dir(d);
+                }
+                eprintln!("zag: warning: not copying {}: {e:#}", rel.display());
             }
         }
-        // Files first: where cloning is not supported, `cp -r` still walks a whole directory
-        // (all of target/) failing file by file; a small file fails at once.
-        entries.sort();
-        for (_, name) in entries {
-            copy(&top.join(&name), &wt.join(&name))?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = copied {
-        eprintln!("zag: warning: CoW clone unavailable ({e:#}), using a plain checkout");
-        git(wt, &["clean", "-ffdxq"])?;
-        git(wt, &["reset", "-q", "--hard"])?;
-        return Ok(false);
     }
-    // Not `reset --hard`: that would rewrite every file and lose its mtime. A mixed reset builds
-    // the index and refreshes it, so files the same as HEAD are left alone; checkout then restores
-    // only the ones `top` had changed or deleted.
-    git(wt, &["reset", "-q"])?;
-    // A copied submodule's `.git` file points at `../.git/modules/...`, which in a worktree is
-    // not there. Pointing it back at the main repo's would share the submodule's index and HEAD
-    // with the checkout; leave it empty instead, like a plain checkout does.
-    for entry in git_bytes(wt, &["ls-files", "-z", "--stage"])?.split(|&b| b == 0) {
-        let entry = String::from_utf8_lossy(entry);
-        if let Some((meta, path)) = entry.split_once('\t')
-            && meta.starts_with("160000 ")
-        {
-            let dir = wt.join(path);
-            match std::fs::symlink_metadata(&dir) {
-                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&dir)?,
-                Ok(_) => std::fs::remove_file(&dir)?,
-                Err(_) => {}
-            }
-            std::fs::create_dir_all(&dir)?;
+    // A copied directory may hold files the base does not ignore after all (`dir/**` with
+    // `!dir/keep` there, all of `dir/` here): they would be untracked, and in the worker's diff.
+    // The worktree was just checked out, so nothing untracked in it is anyone else's.
+    if copied > 0
+        && let Err(e) = git(wt, &["clean", "-ffdq"])
+    {
+        eprintln!("zag: warning: {e:#}");
+    }
+    Ok(copied)
+}
+
+/// The strict directory prefixes of `rel`: `a`, `a/b` for `a/b/c`.
+fn dir_prefixes(rel: &[u8]) -> impl Iterator<Item = &[u8]> {
+    rel.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(i, _)| &rel[..i])
+}
+
+/// Whether `rel` can be copied into `wt` as a new entry: the base tracks nothing at or under it
+/// (a sparse checkout leaves tracked paths off the disk, and check-ignore may still call them
+/// ignored), nothing is there yet, and every ancestor that is there is a real directory, not a
+/// symlink, a file or a submodule.
+fn slot_free(wt: &Path, rel: &[u8], tracked: &HashSet<&[u8]>, tracked_dirs: &HashSet<&[u8]>) -> bool {
+    if tracked.contains(rel) || tracked_dirs.contains(rel) {
+        return false;
+    }
+    for a in dir_prefixes(rel) {
+        if tracked.contains(a) {
+            return false;
+        }
+        match std::fs::symlink_metadata(wt.join(rel_path(a))) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            _ => return false,
         }
     }
-    git(wt, &["checkout", "-q", "--", "."])?;
-    // -ff: also untracked nested repos. Ignored ones stay (no -x).
-    git(wt, &["clean", "-ffdq"])?;
-    Ok(true)
+    matches!(std::fs::symlink_metadata(wt.join(rel_path(rel))), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// `git -C wt check-ignore -z --stdin` on the NUL-terminated paths in `input`: the ignored ones.
+fn check_ignore(wt: &Path, input: Vec<u8>) -> Result<Vec<u8>> {
+    let mut child = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(wt)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().context("git stdin")?;
+    // From another thread: git answers as it reads, and could fill its stdout pipe first.
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child.wait_with_output()?;
+    // 1: none of them is ignored.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        bail!("git check-ignore failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if !matches!(writer.join(), Ok(Ok(()))) {
+        bail!("feeding git check-ignore failed");
+    }
+    Ok(out.stdout)
+}
+
+/// Give each tracked file of `wt` that `top` has unchanged from `base_sha` the mtime it has in
+/// `top`. Same content, same mtime: a build tool judges its caches in `wt` as it would in `top`.
+/// Files `top` changed keep their fresh mtimes, so what depends on them is rebuilt. Never follows
+/// a symlink; a file that fails is left as it is.
+fn carry_mtimes(top: &Path, wt: &Path, base_sha: &str) -> Result<()> {
+    // `git diff` refreshes the index and writes it back, even with --no-optional-locks: give it a
+    // copy of the checkout's, so the checkout is left exactly as it was.
+    let index_of = |dir: &Path| git(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).map(PathBuf::from);
+    let tmp = TempIndex(index_of(wt)?.with_file_name(format!("zag-seed-index-{}", std::process::id())));
+    let _ = std::fs::remove_file(&tmp.0);
+    let index = index_of(top)?;
+    // No index (say a `--no-checkout` worktree): git starts from an empty one, everything counts
+    // as changed, and no mtime is carried over.
+    if index.exists() {
+        std::fs::copy(&index, &tmp.0).context("copying the checkout's index")?;
+        // With the original's mtime: git trusts an entry's stat data only if it is older than
+        // the index, and checks the content of the rest ("racy git").
+        let mtime = std::fs::metadata(&index)?.modified()?;
+        std::fs::File::options().write(true).open(&tmp.0)?.set_modified(mtime)?;
+    }
+    let (ok, changed_out, msg) = git_run(top, &["diff", "-z", "--name-only", "--no-renames", base_sha, "--"], Some(&tmp.0), None)?;
+    if !ok {
+        bail!("git diff failed: {msg}");
+    }
+    let changed: HashSet<&[u8]> = nul_split(&changed_out).collect();
+    let tracked = git_bytes(wt, &["ls-files", "-z"])?;
+    for p in nul_split(&tracked).filter(|p| !changed.contains(p)) {
+        let (t, w) = (top.join(rel_path(p)), wt.join(rel_path(p)));
+        let (Ok(tm), Ok(wm)) = (std::fs::symlink_metadata(&t), std::fs::symlink_metadata(&w)) else { continue };
+        // The size check catches what the diff cannot see (skip-worktree, assume-unchanged).
+        if !tm.is_file() || !wm.is_file() || tm.len() != wm.len() {
+            continue;
+        }
+        if let Ok(m) = tm.modified() {
+            let _ = std::fs::File::open(&w).and_then(|f| f.set_modified(m));
+        }
+    }
+    Ok(())
+}
+
+/// Give every directory under `p` (and `p`) rwx for its owner, so the tree can be deleted: cloned
+/// caches may hold read-only directories. Never follows a symlink. Best-effort.
+fn make_writable(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(m) = std::fs::symlink_metadata(p) else { return };
+    if !m.is_dir() {
+        return;
+    }
+    let mode = m.permissions().mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode | 0o700));
+    }
+    let Ok(rd) = std::fs::read_dir(p) else { return };
+    for e in rd.flatten() {
+        make_writable(&e.path());
+    }
+}
+
+/// `git worktree remove --force`; if read-only directories (from cloned caches) stopped it,
+/// `make_writable` and finish the job by hand. Not by running git again: it got as far as
+/// deleting the worktree's `.git` file, and no longer counts the directory as a worktree.
+/// Only for a linked worktree git has on record: a stale record could name a directory that is
+/// something else by now.
+fn remove_worktree(repo: &Path, wt: &Path) -> Result<()> {
+    if !is_linked_worktree(repo, wt)? {
+        bail!("{} is not a linked worktree of {}; not touching it", wt.display(), repo.display());
+    }
+    let Err(e) = git(repo, &["worktree", "remove", "--force", &wt.display().to_string()]) else { return Ok(()) };
+    make_writable(wt);
+    std::fs::remove_dir_all(wt).with_context(|| format!("{e:#}; then removing {}", wt.display()))?;
+    git(repo, &["worktree", "prune"]).map(drop)
+}
+
+/// Whether `wt` is one of `repo`'s linked worktrees (not its main checkout), going by
+/// `git worktree list`, paths compared canonicalized.
+fn is_linked_worktree(repo: &Path, wt: &Path) -> Result<bool> {
+    let want = wt.canonicalize().with_context(|| format!("resolving {}", wt.display()))?;
+    let list = git_bytes(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    Ok(nul_split(&list)
+        .filter_map(|f| f.strip_prefix(b"worktree "))
+        .skip(1) // the main checkout comes first
+        .any(|p| Path::new(OsStr::from_bytes(p)).canonicalize().is_ok_and(|c| c == want)))
 }
 
 /// Copy-on-write copy of `src` (a file, a symlink or a whole directory) to `dst`, which must not
@@ -543,7 +751,7 @@ pub fn rm(store: &Store, session: &str, name: &str, force: bool) -> Result<()> {
         let _ = zellij::close(session, &key);
     }
     if wt.exists() {
-        git(&repo, &["worktree", "remove", "--force", &wt.display().to_string()])?;
+        remove_worktree(&repo, &wt)?;
     } else {
         // The directory was deleted by hand: git still counts the branch as checked out there
         // and refuses to delete it until the stale worktree entry is pruned.
@@ -715,105 +923,373 @@ mod tests {
         assert_eq!(r.state(), before);
     }
 
-    /// A repo with a committed .gitignore (target/), then a checkout that has moved on from it:
-    /// a.txt changed, img.bin deleted, c.txt untracked, target/x ignored, b.txt untouched but old,
-    /// an untracked nested repo (nested/) and an ignored one (target/repo/). The base also has a
-    /// submodule, checked out in sub/.
-    /// Returns the repo, its base commit and a `--no-checkout` worktree of it (removed on drop).
-    fn clone_setup(tag: &str) -> (Repo, String, Repo) {
-        let r = Repo::new(tag);
-        r.write(".gitignore", "target/\n");
-        let sub = Repo::new(&format!("{tag}-sub"));
-        r.git(&["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub.0.display().to_string(), "sub"]);
-        drop(sub);
-        r.git(&["add", ".gitignore"]);
-        r.git(&["commit", "-qm", "ignore, sub"]);
-        let base = r.git(&["rev-parse", "HEAD"]);
-        r.write("a.txt", "user's edit\n");
-        std::fs::remove_file(r.0.join("img.bin")).unwrap();
-        r.write("c.txt", "untracked\n");
-        std::fs::create_dir(r.0.join("target")).unwrap();
-        r.write("target/x", "cache\n");
-        for d in ["nested", "target/repo"] {
-            std::fs::create_dir(r.0.join(d)).unwrap();
-            git(&r.0.join(d), &["init", "-q"]).unwrap();
-            r.write(&format!("{d}/f"), "nested\n");
+    fn mtime(p: &Path) -> std::time::SystemTime {
+        std::fs::symlink_metadata(p).unwrap().modified().unwrap()
+    }
+    fn set_mtime(p: &Path, t: std::time::SystemTime) {
+        std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+    }
+    const OLD: std::time::Duration = std::time::Duration::from_secs(1_000_000_000);
+    /// Plain `cp -a`: tmpfs cannot reflink, and what is under test is everything around the copy.
+    fn cp(src: &Path, dst: &Path) -> Result<()> {
+        if !Command::new("cp").arg("-a").arg("--").arg(src).arg(dst).status()?.success() {
+            bail!("cp failed");
         }
-        for f in ["b.txt", "target/x"] {
-            let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
-            std::fs::File::options().write(true).open(r.0.join(f)).unwrap().set_modified(old).unwrap();
-        }
+        Ok(())
+    }
+    fn default_exclude() -> Vec<String> {
+        Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))]).unwrap().clone_exclude
+    }
+    /// A plain worktree of `r` at `base`, as `zag new` makes it (removed with `r`'s drop... or by hand).
+    fn worktree(r: &Repo, base: &str) -> Repo {
         let wt = r.0.with_extension("cow");
         let _ = std::fs::remove_dir_all(&wt);
-        r.git(&["worktree", "add", "-q", "--no-checkout", "-b", "zag/t", &wt.display().to_string(), &base]);
-        (r, base, Repo(wt))
+        r.git(&["worktree", "add", "-q", "-b", "zag/t", &wt.display().to_string(), base]);
+        Repo(wt)
     }
-
-    fn mtime(p: &Path) -> std::time::SystemTime {
-        std::fs::metadata(p).unwrap().modified().unwrap()
-    }
-
-    /// `w`'s files are exactly the base commit's, whatever else is (or is not) there.
-    fn assert_base(w: &Repo, base: &str) {
-        assert_eq!(w.git(&["rev-parse", "HEAD"]), base);
-        assert_eq!(w.read("a.txt").unwrap(), lines(|_| None));
-        assert_eq!(w.read("b.txt").unwrap(), "bee\n");
-        assert_eq!(std::fs::read(w.0.join("img.bin")).unwrap(), [0u8, 1, 2, 255, 0, 7]);
-        assert_eq!(w.read(".gitignore").unwrap(), "target/\n");
-        assert!(w.read("c.txt").is_none());
-        assert!(!w.0.join("nested").exists());
-        assert_eq!(std::fs::read_dir(w.0.join("sub")).unwrap().count(), 0);
-        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+    /// Everything about the checkout `seed_caches` must not change: status, index (bytes), and the
+    /// contents and mtimes of the given files.
+    type FileState = (Option<Vec<u8>>, Option<std::time::SystemTime>);
+    fn snapshot(r: &Repo, files: &[&str]) -> (String, Vec<u8>, Vec<FileState>) {
+        let st = r.git(&["status", "--porcelain=v2", "--untracked-files=all", "--ignored"]);
+        let index = std::fs::read(r.0.join(".git/index")).unwrap();
+        let files = files
+            .iter()
+            .map(|f| (std::fs::read(r.0.join(f)).ok(), std::fs::symlink_metadata(r.0.join(f)).ok().map(|m| m.modified().unwrap())))
+            .collect();
+        (st, index, files)
     }
 
     #[test]
-    fn clone_checkout_keeps_ignored_files_and_mtimes() {
-        let (r, base, w) = clone_setup("g");
-        let before = (r.git(&["status", "--porcelain=v2", "--untracked-files=all", "--ignored"]), r.git(&["ls-files", "-s"]));
-        let main_mtimes = (mtime(&r.0.join("b.txt")), mtime(&r.0.join("target/x")));
-        // Plain `cp -a`: tmpfs cannot reflink, and what is under test is everything around the copy.
-        let cp = |src: &Path, dst: &Path| -> Result<()> {
-            let ok = Command::new("cp").arg("-a").arg(src).arg(dst).status()?.success();
-            if !ok {
-                bail!("cp failed");
-            }
-            Ok(())
-        };
-        assert!(clone_checkout(&r.0, &w.0, cp).unwrap());
-        assert_base(&w, &base);
+    fn seed_copies_ignored_and_carries_mtimes() {
+        let r = Repo::new("g");
+        r.write(".gitignore", "target/\n.env\n*.log\n");
+        r.git(&["add", ".gitignore"]);
+        r.git(&["commit", "-qm", "ignore"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        let old = std::time::UNIX_EPOCH + OLD;
+        r.write("a.txt", "user's edit\n");
+        r.write("c.txt", "untracked\n");
+        r.write(".env", "SECRET=1\n");
+        r.write("debug.log", "log\n");
+        std::fs::create_dir(r.0.join("target")).unwrap();
+        r.write("target/x", "cache\n");
+        for f in ["a.txt", "b.txt", "target/x"] {
+            set_mtime(&r.0.join(f), old);
+        }
+        let files = ["a.txt", "b.txt", "c.txt", ".env", "target/x", "img.bin"];
+        let before = snapshot(&r, &files);
+        let w = worktree(&r, &base);
+        let note = seed_caches(&r.0, &w.0, &base, &default_exclude(), cp);
+        assert_eq!(note, " (build caches: 2 entries CoW-cloned)");
         assert_eq!(w.read("target/x").unwrap(), "cache\n");
-        assert_eq!(w.read("target/repo/f").unwrap(), "nested\n");
-        // The checkout's submodule is untouched.
-        assert_eq!(r.read("sub/b.txt").unwrap(), "bee\n");
-        assert!(r.read("nested/f").is_some());
-        assert_eq!((mtime(&w.0.join("b.txt")), mtime(&w.0.join("target/x"))), main_mtimes);
-        // The worktree still has its own .git file, and the checkout is as it was.
-        assert!(std::fs::read_to_string(w.0.join(".git")).unwrap().starts_with("gitdir:"));
-        assert_eq!(r.git(&["status", "--porcelain=v2", "--untracked-files=all", "--ignored"]), before.0);
-        assert_eq!(r.git(&["ls-files", "-s"]), before.1);
-        assert_eq!(r.read("a.txt").unwrap(), "user's edit\n");
-        assert_eq!(r.read("c.txt").unwrap(), "untracked\n");
-        assert_eq!(r.read("target/x").unwrap(), "cache\n");
-        assert!(r.read("img.bin").is_none());
+        assert_eq!(w.read("debug.log").unwrap(), "log\n");
+        assert_eq!(mtime(&w.0.join("target/x")), old);
+        // Unchanged in the checkout: its mtime. Changed: the base's content, with a fresh mtime.
+        assert_eq!(mtime(&w.0.join("b.txt")), old);
+        assert_eq!(w.read("a.txt").unwrap(), lines(|_| None));
+        assert!(mtime(&w.0.join("a.txt")) > std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
+        assert!(w.read(".env").is_none());
+        assert!(w.read("c.txt").is_none());
+        assert!(!w.0.join(format!(".zag-cow-probe-{}", std::process::id())).exists());
+        let gd = PathBuf::from(w.git(&["rev-parse", "--path-format=absolute", "--git-dir"]));
+        assert!(std::fs::read_dir(gd).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("zag-seed-index")));
+        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(snapshot(&r, &files), before);
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
     }
 
     #[test]
-    fn clone_checkout_falls_back_to_plain_checkout() {
-        let (r, base, w) = clone_setup("h");
-        // Fails part-way, after copying something.
-        let copy = |src: &Path, dst: &Path| -> Result<()> {
-            if src.ends_with("target") {
-                std::fs::create_dir(dst)?;
-                std::fs::write(dst.join("x"), "half\n")?;
-                bail!("no reflink here");
-            }
-            Ok(())
-        };
-        assert!(!clone_checkout(&r.0, &w.0, copy).unwrap());
-        assert_base(&w, &base);
-        assert!(!w.0.join("target").exists());
+    fn seed_skips_what_the_base_tracks() {
+        // The base tracks foo/foo (force-added past its own `foo/` rule); the checkout has since
+        // dropped it, and has an ignored foo/ign on disk.
+        let r = Repo::new("h");
+        r.write(".gitignore", "foo/\ntarget/\n");
+        std::fs::create_dir(r.0.join("foo")).unwrap();
+        r.write("foo/foo", "tracked\n");
+        r.git(&["add", "-f", ".gitignore", "foo/foo"]);
+        r.git(&["commit", "-qm", "foo"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        r.git(&["rm", "-q", "-r", "foo"]);
+        r.git(&["commit", "-qm", "no foo"]);
+        std::fs::create_dir(r.0.join("foo")).unwrap();
+        r.write("foo/ign", "ignored\n");
+        std::fs::create_dir(r.0.join("target")).unwrap();
+        r.write("target/x", "cache\n");
+        let w = worktree(&r, &base);
+        let note = seed_caches(&r.0, &w.0, &base, &default_exclude(), cp);
+        assert_eq!(note, " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(w.read("foo/foo").unwrap(), "tracked\n");
+        assert!(!w.0.join("foo/ign").exists());
+        assert!(!w.0.join("foo/foo/foo").exists());
+        assert_eq!(w.read("target/x").unwrap(), "cache\n");
+        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+    }
+
+    #[test]
+    fn seed_uses_the_bases_ignore_rules() {
+        let r = Repo::new("i");
+        r.write(".gitignore", "target/\n");
+        r.git(&["add", ".gitignore"]);
+        r.git(&["commit", "-qm", "ignore"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        r.write(".gitignore", "target/\nscratch/\n");
+        for d in ["target", "scratch"] {
+            std::fs::create_dir(r.0.join(d)).unwrap();
+            r.write(&format!("{d}/x"), "x\n");
+        }
+        let w = worktree(&r, &base);
+        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert!(w.0.join("target/x").exists());
+        assert!(!w.0.join("scratch").exists());
+        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+    }
+
+    #[test]
+    fn seed_never_follows_symlinks() {
+        let r = Repo::new("j");
+        let outside = r.0.with_extension("outside");
+        std::fs::write(&outside, "outside\n").unwrap();
+        let old = std::time::UNIX_EPOCH + OLD;
+        set_mtime(&outside, old);
+        std::os::unix::fs::symlink(&outside, r.0.join("ext")).unwrap();
+        r.write(".gitignore", "target/\n");
+        r.git(&["add", ".gitignore", "ext"]);
+        r.git(&["commit", "-qm", "ext"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        std::fs::create_dir(r.0.join("target")).unwrap();
+        r.write("target/x", "cache\n");
+        // A newer mtime in the checkout's link: carried over, it would land on `outside`.
+        let w = worktree(&r, &base);
+        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(mtime(&outside), old);
+        assert!(std::fs::symlink_metadata(w.0.join("ext")).unwrap().is_symlink());
+        r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn seed_without_cow_copies_nothing() {
+        let r = Repo::new("k");
+        r.write(".gitignore", "target/\n");
+        r.git(&["add", ".gitignore"]);
+        r.git(&["commit", "-qm", "ignore"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        std::fs::create_dir(r.0.join("target")).unwrap();
+        r.write("target/x", "cache\n");
+        set_mtime(&r.0.join("b.txt"), std::time::UNIX_EPOCH + OLD);
+        let w = worktree(&r, &base);
+        let wt_mtime = mtime(&w.0.join("b.txt"));
+        // Fails, after leaving something behind.
+        let fail = |_: &Path, dst: &Path| -> Result<()> {
+            std::fs::write(dst, "half")?;
+            bail!("Operation not supported")
+        };
+        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], fail), "");
+        assert!(!w.0.join("target").exists());
+        assert_eq!(mtime(&w.0.join("b.txt")), wt_mtime);
+        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+    }
+
+    #[test]
+    fn seed_cleans_up_a_failed_entry() {
+        let r = Repo::new("l");
+        r.write(".gitignore", "target/\nnew/\n");
+        r.git(&["add", ".gitignore"]);
+        r.git(&["commit", "-qm", "ignore"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        for d in ["target", "deps/new"] {
+            std::fs::create_dir_all(r.0.join(d)).unwrap();
+            r.write(&format!("{d}/x"), "x\n");
+        }
+        let w = worktree(&r, &base);
+        // deps/new fails half-way: it and the deps/ made for it go; target/ is copied.
+        let copy = |src: &Path, dst: &Path| -> Result<()> {
+            if src.ends_with("deps/new") {
+                std::fs::create_dir(dst)?;
+                std::fs::write(dst.join("x"), "half")?;
+                bail!("disk full");
+            }
+            cp(src, dst)
+        };
+        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], copy), " (build caches: 1 entry CoW-cloned)");
+        assert!(w.0.join("target/x").exists());
+        assert!(!w.0.join("deps").exists());
+        r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+    }
+
+    #[test]
+    fn seed_skips_paths_a_sparse_base_tracks() {
+        // The base tracks sp/a and t.log (force-added past its own rules); the checkout has since
+        // untracked them, so it lists sp/ and t.log as ignored. The worktree is sparse: neither
+        // is on its disk, yet both are the base's.
+        let r = Repo::new("o");
+        r.write(".gitignore", "sp/\n*.log\ntarget/\n");
+        std::fs::create_dir(r.0.join("sp")).unwrap();
+        r.write("sp/a", "tracked\n");
+        r.write("t.log", "tracked\n");
+        r.git(&["add", "-f", ".gitignore", "sp/a", "t.log"]);
+        r.git(&["commit", "-qm", "sp"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        r.git(&["rm", "-q", "-r", "--cached", "sp", "t.log"]);
+        r.git(&["commit", "-qm", "untrack"]);
+        r.write("sp/ign", "ignored\n");
+        std::fs::create_dir(r.0.join("target")).unwrap();
+        r.write("target/x", "cache\n");
+        let w = worktree(&r, &base);
+        w.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/sp/", "!/t.log"]);
+        assert!(!w.0.join("sp").exists() && !w.0.join("t.log").exists());
+        // git's check-ignore already declines these; slot_free does not count on that.
+        let out = git_bytes(&w.0, &["ls-files", "-z"]).unwrap();
+        let tracked: HashSet<&[u8]> = nul_split(&out).collect();
+        let dirs: HashSet<&[u8]> = tracked.iter().flat_map(|p| dir_prefixes(p)).collect();
+        for rel in ["sp", "sp/a", "t.log"] {
+            assert!(!slot_free(&w.0, rel.as_bytes(), &tracked, &dirs), "{rel}");
+        }
+        assert!(slot_free(&w.0, b"spx", &tracked, &dirs));
+        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert!(!w.0.join("sp").exists());
+        assert!(!w.0.join("t.log").exists());
+        assert!(w.0.join("target/x").exists());
+        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+    }
+
+    #[test]
+    fn seed_takes_names_that_look_like_pathspec_magic() {
+        let r = Repo::new("p");
+        r.write(".gitignore", "*.log\ntarget/\n");
+        r.git(&["add", ".gitignore"]);
+        r.git(&["commit", "-qm", "ignore"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        r.write(":!a.log", "x\n");
+        std::fs::create_dir(r.0.join("target")).unwrap();
+        r.write("target/x", "cache\n");
+        let w = worktree(&r, &base);
+        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 2 entries CoW-cloned)");
+        assert_eq!(w.read(":!a.log").unwrap(), "x\n");
+        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+    }
+
+    #[test]
+    fn seed_cleans_files_the_base_does_not_ignore() {
+        // The base ignores what is in dir/ but dir/keep; the checkout, all of dir/.
+        let r = Repo::new("q");
+        r.write(".gitignore", "dir/**\n!dir/keep\n");
+        r.git(&["add", ".gitignore"]);
+        r.git(&["commit", "-qm", "ignore"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        r.write(".gitignore", "dir/\n");
+        std::fs::create_dir(r.0.join("dir")).unwrap();
+        r.write("dir/keep", "keep\n");
+        r.write("dir/x", "x\n");
+        let w = worktree(&r, &base);
+        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert!(w.0.join("dir/x").exists());
+        assert!(!w.0.join("dir/keep").exists());
+        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(r.read("dir/keep").unwrap(), "keep\n");
+        r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+    }
+
+    #[test]
+    fn seed_keeps_racy_git_working() {
+        let r = Repo::new("r");
+        // ctime cannot be set back; without this it alone would give the change away.
+        r.git(&["config", "core.trustctime", "false"]);
+        r.write(".gitignore", "target/\n");
+        r.git(&["add", ".gitignore"]);
+        r.git(&["commit", "-qm", "ignore"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        std::fs::create_dir(r.0.join("target")).unwrap();
+        r.write("target/x", "cache\n");
+        // b.txt changed in place, same size and mtime, so its index entry's stat data still
+        // matches; the index is no newer than the entry, so git must look at the content. An old
+        // mtime: git may compare whole seconds, and a fresh copy of the index must be newer.
+        let t = std::time::UNIX_EPOCH + OLD;
+        set_mtime(&r.0.join("b.txt"), t);
+        r.git(&["update-index", "--refresh"]);
+        assert!(r.git(&["ls-files", "--debug", "b.txt"]).contains("mtime: 1000000000:"));
+        r.write("b.txt", "BEE\n");
+        set_mtime(&r.0.join("b.txt"), t);
+        set_mtime(&r.0.join(".git/index"), t);
+        let w = worktree(&r, &base);
+        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(w.read("b.txt").unwrap(), "bee\n");
+        assert_ne!(mtime(&w.0.join("b.txt")), t);
+        r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+    }
+
+    #[test]
+    fn seed_without_an_index_in_the_checkout() {
+        let r = Repo::new("s");
+        r.write(".gitignore", "target/\n");
+        r.git(&["add", ".gitignore"]);
+        r.git(&["commit", "-qm", "ignore"]);
+        let base = r.git(&["rev-parse", "HEAD"]);
+        std::fs::create_dir(r.0.join("target")).unwrap();
+        r.write("target/x", "cache\n");
+        set_mtime(&r.0.join("b.txt"), std::time::UNIX_EPOCH + OLD);
+        let w = worktree(&r, &base);
+        let wt_mtime = mtime(&w.0.join("b.txt"));
+        std::fs::remove_file(r.0.join(".git/index")).unwrap();
+        carry_mtimes(&r.0, &w.0, &base).unwrap();
+        assert_eq!(mtime(&w.0.join("b.txt")), wt_mtime);
+        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert!(!r.0.join(".git/index").exists());
+        r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
+    }
+
+    #[test]
+    fn remove_worktree_leaves_unregistered_dirs_alone() {
+        let r = Repo::new("n");
+        // A directory where a stale record says a worktree was: never git's to remove.
+        let other = r.0.with_extension("other");
+        std::fs::create_dir_all(other.join("d")).unwrap();
+        std::fs::write(other.join("d/f"), "mine
+").unwrap();
+        let e = remove_worktree(&r.0, &other).unwrap_err().to_string();
+        assert!(e.contains("not a linked worktree"), "{e}");
+        assert_eq!(std::fs::read_to_string(other.join("d/f")).unwrap(), "mine\n");
+        // Nor is the main checkout, nor a path that is not there.
+        assert!(remove_worktree(&r.0, &r.0).is_err());
+        assert!(r.read("b.txt").is_some());
+        assert!(remove_worktree(&r.0, &r.0.with_extension("missing")).is_err());
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn remove_worktree_with_read_only_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = Repo::new("m");
+        let base = r.git(&["rev-parse", "HEAD"]);
+        let w = worktree(&r, &base);
+        std::fs::create_dir_all(w.0.join("cache/ro/deeper")).unwrap();
+        w.write("cache/ro/deeper/f", "f\n");
+        w.write("cache/ro/g", "g\n");
+        std::os::unix::fs::symlink("/", w.0.join("cache/ro/root")).unwrap();
+        for d in ["cache/ro/deeper", "cache/ro"] {
+            std::fs::set_permissions(w.0.join(d), std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // Through another spelling of the same path.
+        remove_worktree(&r.0, &w.0.parent().unwrap().join(".").join(w.0.file_name().unwrap())).unwrap();
+        assert!(!w.0.exists());
+        assert!(!r.git(&["worktree", "list", "--porcelain"]).contains(".cow"));
+        // make_writable alone, on a plain tree.
+        let t = r.0.join("t");
+        std::fs::create_dir_all(t.join("a/b")).unwrap();
+        std::fs::write(t.join("a/b/f"), "f").unwrap();
+        for d in ["a/b", "a", ""] {
+            std::fs::set_permissions(t.join(d), std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        make_writable(&t);
+        assert_eq!(std::fs::metadata(t.join("a/b")).unwrap().permissions().mode() & 0o777, 0o755);
+        std::fs::remove_dir_all(&t).unwrap();
+        r.git(&["branch", "-D", "zag/t"]);
     }
 
     #[test]

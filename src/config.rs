@@ -15,8 +15,8 @@ pub const AGENTS: &[&str] = &["claude", "agy"];
 /// Who answers workers' confirmation prompts: the boss (it may also hand one to the user), or only
 /// the user.
 pub const APPROVALS: &[&str] = &["boss", "user"];
-/// How `zag new` fills a worktree: a copy-on-write clone of the checkout (build caches included),
-/// falling back to a plain checkout, or always a plain checkout.
+/// Whether `zag new` gives a worktree copy-on-write clones of the checkout's gitignored files
+/// (build caches), where the filesystem can clone: "auto", or never: "off".
 pub const CLONE: &[&str] = &["auto", "off"];
 const BUILTIN: &str = "built-in";
 
@@ -28,6 +28,7 @@ struct RawConfig {
     worker: Option<String>,
     approvals: Option<String>,
     clone: Option<String>,
+    clone_exclude: Option<Vec<String>>,
     #[serde(default)]
     profiles: BTreeMap<String, RawProfile>,
 }
@@ -103,6 +104,8 @@ pub struct Config {
     pub approvals: String,
     /// One of `CLONE`.
     pub clone: String,
+    /// Gitignored entries `clone = "auto"` never copies (patterns for `excluded`).
+    pub clone_exclude: Vec<String>,
     pub profiles: BTreeMap<String, Profile>,
     /// Every layer looked at, built-in first, with whether it exists.
     pub layers: Vec<(String, bool)>,
@@ -180,6 +183,7 @@ impl Config {
             worker: String::new(),
             approvals: String::new(),
             clone: String::new(),
+            clone_exclude: vec![],
             profiles: BTreeMap::new(),
             layers: vec![],
         };
@@ -208,6 +212,9 @@ impl Config {
                     bail!("clone = {m:?} in {source}: expected one of: {}", CLONE.join(", "));
                 }
                 c.clone = m;
+            }
+            if let Some(x) = raw.clone_exclude {
+                c.clone_exclude = x;
             }
             for (name, rp) in raw.profiles {
                 c.merge_profile(&name, rp, source)?;
@@ -308,7 +315,9 @@ impl Config {
         }
         out.push_str(&format!("boss: {}    worker (default for `zag new`): {}\n", self.boss, self.worker));
         out.push_str(&format!("approvals (who answers workers' confirmation prompts): {}\n", self.approvals));
-        out.push_str(&format!("clone (how `zag new` fills a worktree): {}\n\n", self.clone));
+        out.push_str(&format!("clone (CoW-clone gitignored build caches into new worktrees): {}\n", self.clone));
+        let x = if self.clone_exclude.is_empty() { "(none)".to_string() } else { self.clone_exclude.join(" ") };
+        out.push_str(&format!("clone_exclude (never cloned): {x}\n\n"));
         for p in self.profiles.values() {
             let mut marks = vec![];
             if p.name == self.boss {
@@ -351,6 +360,57 @@ impl Config {
         }
         out
     }
+}
+
+/// Whether the entry `rel` (a path relative to the checkout, as `git ls-files` lists it, without
+/// a trailing `/`) matches one of `patterns`, the way .gitignore patterns match: trailing `/`
+/// dropped; a pattern still holding a `/` is anchored at the top (a leading `/` dropped) and
+/// matches `rel` or any directory above it; one without matches any component of `rel`.
+/// `*` matches any run of bytes but `/`, `?` any one byte but `/`; nothing else is special.
+pub fn excluded(patterns: &[String], rel: &[u8]) -> bool {
+    let components = || rel.split(|&b| b == b'/');
+    let prefixes = || rel.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(i, _)| &rel[..i]).chain([rel]);
+    patterns.iter().any(|p| {
+        let mut p = p.as_bytes();
+        while let Some(q) = p.strip_suffix(b"/") {
+            p = q;
+        }
+        if p.is_empty() {
+            false
+        } else if p.contains(&b'/') {
+            let p = p.strip_prefix(b"/").unwrap_or(p);
+            prefixes().any(|s| glob(p, s))
+        } else {
+            components().any(|c| glob(p, c))
+        }
+    })
+}
+
+/// `*` and `?` matching, neither crossing `/`. Iterative: on a mismatch only the last `*` takes
+/// one more byte, which is enough (an earlier `*` could only take bytes the last one can).
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    let (mut pi, mut si) = (0, 0);
+    // The last `*` seen, and where in `s` its match ends so far.
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, si));
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == s[si] || (p[pi] == b'?' && s[si] != b'/')) {
+            pi += 1;
+            si += 1;
+        } else if let Some((sp, end)) = star
+            && s[end] != b'/'
+        {
+            // That `*` cannot take a `/`, and no earlier one could take it either.
+            star = Some((sp, end + 1));
+            pi = sp + 1;
+            si = end + 1;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&b| b == b'*')
 }
 
 fn shell_words(args: &[String]) -> String {
@@ -501,7 +561,74 @@ mod tests {
         assert_eq!(layers(&["clone = \"off\"", "boss = \"opus\""]).unwrap().clone, "off");
         let e = format!("{:#}", layers(&["clone = \"always\""]).unwrap_err());
         assert!(e.contains("always") && e.contains("layer0") && e.contains("auto, off"), "{e}");
-        assert!(layers(&["clone = \"off\""]).unwrap().describe().contains("clone (how `zag new` fills a worktree): off"));
+        assert!(layers(&["clone = \"off\""]).unwrap().describe().contains("clone (CoW-clone gitignored build caches into new worktrees): off"));
+    }
+
+    #[test]
+    fn clone_exclude_layers() {
+        let c = layers(&[]).unwrap();
+        assert_eq!(c.clone_exclude, [".env", ".env.*", "*.pem", "*.key", "*.tfstate", "*.tfstate.*"]);
+        assert!(c.describe().contains("clone_exclude (never cloned): .env .env.* *.pem"));
+        // A later layer replaces the list whole; [] excludes nothing.
+        let c = layers(&["clone_exclude = [\"a\", \"b\"]", "clone_exclude = [\"c\"]"]).unwrap();
+        assert_eq!(c.clone_exclude, ["c"]);
+        let c = layers(&["clone_exclude = [\"a\"]", "clone_exclude = []", "boss = \"opus\""]).unwrap();
+        assert!(c.clone_exclude.is_empty());
+        assert!(c.describe().contains("clone_exclude (never cloned): (none)"));
+        assert!(layers(&["clone_exclude = \"x\""]).is_err());
+    }
+
+    #[test]
+    fn exclude_globs() {
+        let ex = |pats: &[&str], rel: &str| excluded(&pats.iter().map(|p| p.to_string()).collect::<Vec<_>>(), rel.as_bytes());
+        let d = layers(&[]).unwrap().clone_exclude;
+        let dx = |rel: &str| excluded(&d, rel.as_bytes());
+        for yes in [".env", "app/.env", "sub/.env", ".env.local", "a/b/.env.prod", "key.pem", "x/tls.key", "terraform.tfstate", "t/terraform.tfstate.backup", "a/.env/b"] {
+            assert!(dx(yes), "{yes}");
+        }
+        for no in ["target", ".envrc", "env", "a.env", "pem", "key.pem.d/x/y", "tfstate", "x.keys"] {
+            assert!(!dx(no), "{no}");
+        }
+        // No `/`: any component, so a directory takes what is under it along.
+        assert!(ex(&["local"], "x/local/secret.json"));
+        assert!(ex(&["local"], "local"));
+        assert!(!ex(&["local"], "x/locals/secret.json"));
+        assert!(ex(&["*.log"], "a/b/c.log"));
+        // With `/`: anchored at the top, matching the path or a directory above it.
+        assert!(ex(&["a/local"], "a/local/secret.json"));
+        assert!(ex(&["a/local"], "a/local"));
+        assert!(!ex(&["a/local"], "x/a/local/secret.json"));
+        assert!(ex(&["/local"], "local/x"));
+        assert!(!ex(&["/local"], "x/local"));
+        assert!(ex(&["a/*.log"], "a/c.log"));
+        assert!(!ex(&["a/*.log"], "a/b/c.log"));
+        assert!(!ex(&["a/*.log"], "x/a/c.log"));
+        assert!(ex(&["a/*/c.log"], "a/b/c.log"));
+        assert!(ex(&["a/*"], "a/b/c"));
+        // Trailing `/` dropped.
+        assert!(ex(&["local/"], "local"));
+        assert!(ex(&["a/local//"], "a/local/f"));
+        assert!(!ex(&["/", ""], "x"));
+        // `*` and `?` never cross `/`.
+        assert!(ex(&["?.txt"], "d/x.txt"));
+        assert!(!ex(&["?.txt"], "xy.txt"));
+        assert!(!ex(&["a?b"], "a/b"));
+        assert!(!ex(&["a*b"], "a/b"));
+        assert!(ex(&["a*"], "ab/c")); // the component "ab"
+        assert!(!ex(&["a*/c"], "ab/x/c"));
+        assert!(ex(&["*"], "anything"));
+        assert!(ex(&["**x"], "ax"));
+        assert!(ex(&["a*b*c"], "aXbYbZc"));
+        assert!(!ex(&["a*b*c"], "aXbYbZ"));
+        assert!(!ex(&[], ".env"));
+        assert!(!ex(&["[ab]"], "a"));
+        assert!(ex(&["[ab]"], "[ab]"));
+        // No exponential backtracking.
+        let long = "a".repeat(200);
+        let t = std::time::Instant::now();
+        assert!(!ex(&["*a*a*a*a*a*a*a*a*a*a*a*a*b"], &long));
+        assert!(!ex(&["x/*a*a*a*a*a*a*a*a*a*a*a*a*b"], &format!("x/{long}")));
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]

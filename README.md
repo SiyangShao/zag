@@ -83,7 +83,8 @@ profile; `zag new` uses `-p <profile>`, else the `worker` profile.
 boss = "opus"        # profile the boss runs with
 worker = "helium"    # profile for `zag new` without -p
 approvals = "boss"   # who answers workers' permission prompts: "boss" (may hand one to you) | "user"
-clone = "auto"       # CoW-clone the main checkout for gitignored files: "auto" | "off"
+clone = "auto"       # CoW-clone gitignored entries into new worktrees: "auto" | "off"
+clone_exclude = [".env", ".env.*", "*.pem", "*.key", "*.tfstate", "*.tfstate.*"]
 
 [profiles.opus]
 agent = "claude"     # claude | agy
@@ -110,17 +111,26 @@ session rewrite the CLI's global settings, which parallel agents would fight ove
 
 ### Worktree CoW cloning
 
-When `zag new` creates a worktree and `clone = "auto"` (the default), if the filesystem supports
-CoW cloning (reflink on Linux such as XFS, btrfs, bcachefs, or ZFS 2.2+; APFS on macOS), zag
-CoW-clones the entire main checkout (no extra disk space, nearly instant), then uses git to reset
-tracked files to the base commit and remove untracked non-ignored files. Tracked files match the
-base commit exactly (uncommitted changes in the main checkout remain invisible), while gitignored
-files (build artifacts/caches, dependency dirs, local config like `.env`) become an independent
-copy from dispatch time. Changes on either side do not affect the other; unchanged files keep
-their mtime, so incremental builds hit the cache immediately and parallel workers do not contend
-over the same build directory. If the filesystem does not support CoW cloning, zag falls back to a
-plain git worktree (without those ignored files) and prints a warning line. Set `clone = "off"` to
-disable this. `zag diff` and `zag merge` still exclude gitignored files.
+`zag new` always creates the worktree with plain `git worktree add`, so tracked files match the
+base commit exactly and submodules, hooks, LFS, etc. behave natively.
+
+- **`clone = "auto"` (default):** CoW-clones gitignored entries from the main checkout (e.g.
+  `target/`, `node_modules/`, listed by `git ls-files -o -i --directory`), only copying entries
+  that are also ignored by the worker's `.gitignore` and do not already exist there.
+- **Exclusions:** entries matching `clone_exclude` (default above) are skipped. Limitation: if an
+  entire directory is ignored, files inside it (e.g. `local/.env`) cannot be excluded individually.
+- **Incremental builds:** for tracked files in the main checkout that match base, the worker's
+  copy gets the main checkout's mtime, so builds hit the cache immediately while changed files
+  recompile normally. Each worker gets its own copy, so parallel builds do not contend or overwrite
+  each other.
+- **Filesystems:** requires reflink on Linux (XFS with `reflink=1`, btrfs, bcachefs, ZFS 2.2+ with
+  block cloning) or APFS on macOS. If unsupported, zag prints a note and starts the worker without
+  caches. Time scales with the number of copied files.
+- **Where it helps:** most useful for Rust (reuses compiled dependencies), JS/TS (`node_modules`,
+  incremental outputs), and relative-path Make/Ninja. Limited for CMake/Meson build dirs and Python
+  venvs, which hardcode the main checkout's absolute path.
+- **Off & cleanup:** `clone = "off"` copies nothing. `zag diff` and `zag merge` still exclude
+  gitignored files. `zag rm` can remove read-only cloned cache directories.
 
 ### Several models on one task
 

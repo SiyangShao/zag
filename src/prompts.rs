@@ -107,7 +107,7 @@ worker 跑在后台 tab `zag-workers:<仓库名>` 里，用户平时不看那里
 
 ## worker 能看到什么
 
-- tracked 文件只有 base 提交时的内容：主工作区里**未提交的改动它看不到**。配置 `clone = "auto"`（默认）且文件系统支持 CoW 克隆时，被 gitignore 的东西（构建产物、依赖目录、本地配置）是派发那一刻主工作区里的一份独立副本（之后互不影响，未改动文件保留 mtime 可命中增量构建缓存）；否则退回普通 git worktree，没有这些 ignored 文件。
+- worktree 用普通的 `git worktree add` 建出，tracked 文件只有 base 提交时的内容（主工作区里**未提交的改动它看不到**）。配置 `clone = "auto"`（默认）且文件系统支持 CoW 克隆时，主工作区里被 gitignore 的条目（排除 `clone_exclude` 后）会额外克隆一份独立副本进去，并把与 base 相同的 tracked 文件 mtime 对齐到主工作区以命中增量构建缓存；否则照常启动，只是没有这些缓存。
 - 只有你写在任务和消息里的内容，看不到你和用户的对话。
 - zag 的 worker 规则（下面的报告协议、worktree 位置）：claude 通过 system prompt 拿到，agy 通过 `--add-dir` 目录里的 `GEMINI.md` 进入系统指令。
 - worker 以自动权限模式运行，仍可能卡在权限确认框上，见下面“确认框”。
@@ -142,7 +142,7 @@ pub fn worker(name: &str, boss: &str, worktree: &str, branch: &str, agent: &str)
 
 ## 环境
 
-- worktree 从派发时的提交建出：主工作区里未提交的改动不在这里。配置 `clone = "auto"`（默认）且文件系统支持 CoW 克隆时，被 gitignore 的东西（构建产物、依赖目录、本地配置）是派发那一刻主工作区的一份独立副本（之后互不影响，保留原 mtime 可直接命中增量构建缓存）；否则退回普通 git worktree，没有这些 ignored 文件。
+- worktree 用普通的 `git worktree add` 从派发时的提交建出：主工作区里未提交的改动不在这里。配置 `clone = "auto"`（默认）且文件系统支持 CoW 克隆时，主工作区里被 gitignore 的条目（排除 `clone_exclude` 后）已额外克隆为独立副本（之后互不影响），且与 base 相同的 tracked 文件 mtime 已对齐主工作区以命中增量构建缓存；否则照常工作，只是没有这些缓存。
 - boss 只通过 `zag diff` / `zag merge` 拿你的成果：这个 worktree 相对派发点的全部改动（提交、未提交、新文件，不含报告文件和被 gitignore 的文件）。worktree 外的改动它拿不到；你的提交在 merge 时会被压平，提交信息不保留。
 - 遇到权限确认框时你会停在那里：boss 会被通知，可能替你批准一次、拒绝（会中断你这一轮，随后通常发来原因和下一步），也可能要等用户；用户不在这个 tab。
 - zag 命令操作的是整个会话里的所有 agent（`rm` 会删 worktree），是 boss 的工具；汇报和等待都不需要它们。

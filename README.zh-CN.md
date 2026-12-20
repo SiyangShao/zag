@@ -77,7 +77,8 @@ zag 第一次加载插件时，zellij 会在一个浮动窗口里请你授权：
 boss = "opus"        # boss 用的 profile
 worker = "helium"    # zag new 不写 -p 时用的 profile
 approvals = "boss"   # worker 的权限确认框谁来回答："boss"（拿不准时交给你）| "user"
-clone = "auto"       # CoW 克隆主工作区以带上 gitignored 文件："auto" | "off"
+clone = "auto"       # 把 gitignored 条目 CoW 克隆到新 worktree："auto" | "off"
+clone_exclude = [".env", ".env.*", "*.pem", "*.key", "*.tfstate", "*.tfstate.*"]
 
 [profiles.opus]
 agent = "claude"     # claude | agy
@@ -99,14 +100,14 @@ use_for = "..."      # 可选：给 boss 看的用途说明
 
 ### worktree CoW 克隆
 
-`zag new` 建 worktree 时，若配置 `clone = "auto"`（默认）且文件系统支持 CoW 克隆（Linux 上支持 reflink
-的 XFS、btrfs、bcachefs、ZFS 2.2+ 等，macOS 上 APFS），zag 会把主工作区整个 CoW 克隆过去（不占额外空间、
-几乎瞬间），再用 git 把 tracked 文件纠正成 base 提交的内容、删掉未跟踪的非 ignored 文件。结果：tracked
-文件和 base 完全一致（主工作区未提交的改动仍然看不到），而被 gitignore 的东西（构建产物/缓存、依赖目录、
-`.env` 之类本地配置）是派发那一刻主工作区里的一份独立副本，之后两边互不影响；未改动文件保留原 mtime，
-所以增量构建直接命中缓存，多个 worker 并行构建也不会争用同一个构建目录。文件系统不支持时自动退回普通
-git worktree（没有这些 ignored 文件），并打一行警告。设为 `clone = "off"` 可关闭。`zag diff` 和
-`zag merge` 依旧不含 gitignored 文件。
+`zag new` 永远用普通的 `git worktree add` 建 worktree，tracked 文件就是 base 提交的内容，子模块、hook、LFS 等全部是 git 原生行为。
+
+- **`clone = "auto"`（默认）：** 额外把主工作区里被 gitignore 的条目（`target/`、`node_modules/` 这类，按 `git ls-files -o -i --directory` 列出）用 CoW 克隆进去。只复制在 worker 的 `.gitignore` 里也被忽略、且 worker 里尚不存在的条目。
+- **排除规则：** 匹配 `clone_exclude`（默认值见上）的条目跳过。局限：某个目录整个被 ignore 时，它里面的文件排除不了（如 `local/.env`）。
+- **增量构建：** 对主工作区里内容和 base 相同的 tracked 文件，把 worker 那份的 mtime 改成主工作区的，直接命中缓存；改过的文件正常重编。每个 worker 有独立的一份缓存，并行构建不会抢锁或互相覆盖。
+- **适用文件系统：** Linux 上支持 reflink 的文件系统（XFS `reflink=1`、btrfs、bcachefs、开启 block cloning 的 ZFS 2.2+），macOS 上的 APFS。不支持时打一行说明，worker 照常启动，只是没有缓存。耗时随被复制的文件数增长。
+- **收益范围：** 收益最大的是 Rust（第三方依赖编译产物全部复用）、JS/TS（`node_modules`、增量产物）、相对路径的 Make/Ninja。收益有限的是 CMake/Meson 的 build 目录和 Python venv，因为里面写死了主工作区的绝对路径。
+- **关闭与清理：** `clone = "off"` 时不复制任何东西。`zag diff` / `zag merge` 依旧不含 gitignored 文件。`zag rm` 能删除克隆过来的只读缓存目录。
 
 ### 同一任务用多个模型
 
