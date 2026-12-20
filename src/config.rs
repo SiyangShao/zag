@@ -15,6 +15,9 @@ pub const AGENTS: &[&str] = &["claude", "agy"];
 /// Who answers workers' confirmation prompts: the boss (it may also hand one to the user), or only
 /// the user.
 pub const APPROVALS: &[&str] = &["boss", "user"];
+/// How `zag new` fills a worktree: a copy-on-write clone of the checkout (build caches included),
+/// falling back to a plain checkout, or always a plain checkout.
+pub const CLONE: &[&str] = &["auto", "off"];
 const BUILTIN: &str = "built-in";
 
 /// One layer as written. `None` means "not set here"; `Some("")` clears the field.
@@ -24,6 +27,7 @@ struct RawConfig {
     boss: Option<String>,
     worker: Option<String>,
     approvals: Option<String>,
+    clone: Option<String>,
     #[serde(default)]
     profiles: BTreeMap<String, RawProfile>,
 }
@@ -97,6 +101,8 @@ pub struct Config {
     pub worker: String,
     /// One of `APPROVALS`.
     pub approvals: String,
+    /// One of `CLONE`.
+    pub clone: String,
     pub profiles: BTreeMap<String, Profile>,
     /// Every layer looked at, built-in first, with whether it exists.
     pub layers: Vec<(String, bool)>,
@@ -173,6 +179,7 @@ impl Config {
             boss: String::new(),
             worker: String::new(),
             approvals: String::new(),
+            clone: String::new(),
             profiles: BTreeMap::new(),
             layers: vec![],
         };
@@ -195,6 +202,12 @@ impl Config {
                     bail!("approvals = {a:?} in {source}: expected one of: {}", APPROVALS.join(", "));
                 }
                 c.approvals = a;
+            }
+            if let Some(m) = raw.clone {
+                if !CLONE.contains(&m.as_str()) {
+                    bail!("clone = {m:?} in {source}: expected one of: {}", CLONE.join(", "));
+                }
+                c.clone = m;
             }
             for (name, rp) in raw.profiles {
                 c.merge_profile(&name, rp, source)?;
@@ -294,7 +307,8 @@ impl Config {
             out.push_str(&format!("  {src}{}\n", if *exists { "" } else { " (not found)" }));
         }
         out.push_str(&format!("boss: {}    worker (default for `zag new`): {}\n", self.boss, self.worker));
-        out.push_str(&format!("approvals (who answers workers' confirmation prompts): {}\n\n", self.approvals));
+        out.push_str(&format!("approvals (who answers workers' confirmation prompts): {}\n", self.approvals));
+        out.push_str(&format!("clone (how `zag new` fills a worktree): {}\n\n", self.clone));
         for p in self.profiles.values() {
             let mut marks = vec![];
             if p.name == self.boss {
@@ -408,6 +422,7 @@ mod tests {
         let c = layers(&[]).unwrap();
         assert_eq!((c.boss.as_str(), c.worker.as_str()), ("opus", "helium"));
         assert_eq!(c.approvals, "boss");
+        assert_eq!(c.clone, "auto");
         let claude = c.get("claude").unwrap();
         assert_eq!((claude.model.as_ref(), claude.effort.as_ref()), (None, None));
         assert!(claude.launch_args().is_empty());
@@ -478,6 +493,15 @@ mod tests {
         let e = format!("{:#}", layers(&["approvals = \"auto\""]).unwrap_err());
         assert!(e.contains("auto") && e.contains("layer0") && e.contains("boss, user"), "{e}");
         assert!(layers(&["approvals = \"user\""]).unwrap().describe().contains("approvals (who answers workers' confirmation prompts): user"));
+    }
+
+    #[test]
+    fn clone() {
+        assert_eq!(layers(&["clone = \"off\""]).unwrap().clone, "off");
+        assert_eq!(layers(&["clone = \"off\"", "boss = \"opus\""]).unwrap().clone, "off");
+        let e = format!("{:#}", layers(&["clone = \"always\""]).unwrap_err());
+        assert!(e.contains("always") && e.contains("layer0") && e.contains("auto, off"), "{e}");
+        assert!(layers(&["clone = \"off\""]).unwrap().describe().contains("clone (how `zag new` fills a worktree): off"));
     }
 
     #[test]

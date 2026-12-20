@@ -83,6 +83,7 @@ profile; `zag new` uses `-p <profile>`, else the `worker` profile.
 boss = "opus"        # profile the boss runs with
 worker = "helium"    # profile for `zag new` without -p
 approvals = "boss"   # who answers workers' permission prompts: "boss" (may hand one to you) | "user"
+clone = "auto"       # CoW-clone the main checkout for gitignored files: "auto" | "off"
 
 [profiles.opus]
 agent = "claude"     # claude | agy
@@ -106,6 +107,20 @@ profiles pass no model flags (your CLIs' own defaults); `opus` (claude) implemen
 carbon > opus > neon > helium. zag does not check model
 or effort names. Models and efforts are set only by launch flags: `/model` and `/effort` inside a
 session rewrite the CLI's global settings, which parallel agents would fight over.
+
+### Worktree CoW cloning
+
+When `zag new` creates a worktree and `clone = "auto"` (the default), if the filesystem supports
+CoW cloning (reflink on Linux such as XFS, btrfs, bcachefs, or ZFS 2.2+; APFS on macOS), zag
+CoW-clones the entire main checkout (no extra disk space, nearly instant), then uses git to reset
+tracked files to the base commit and remove untracked non-ignored files. Tracked files match the
+base commit exactly (uncommitted changes in the main checkout remain invisible), while gitignored
+files (build artifacts/caches, dependency dirs, local config like `.env`) become an independent
+copy from dispatch time. Changes on either side do not affect the other; unchanged files keep
+their mtime, so incremental builds hit the cache immediately and parallel workers do not contend
+over the same build directory. If the filesystem does not support CoW cloning, zag falls back to a
+plain git worktree (without those ignored files) and prints a warning line. Set `clone = "off"` to
+disable this. `zag diff` and `zag merge` still exclude gitignored files.
 
 ### Several models on one task
 

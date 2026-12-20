@@ -19,6 +19,15 @@ worker = "helium"    # profile for `zag new` without -p
 # zag only ever picks "yes, this once" or cancel, never an "always allow" option.
 approvals = "boss"
 
+# How `zag new` fills a worker's worktree:
+#   "auto": a copy-on-write clone of the checkout (reflink on Linux, e.g. Btrfs or XFS; clonefile
+#           on APFS), so the worker starts with warm build caches; tracked files are then reset to
+#           the base commit and untracked files removed. Where the filesystem cannot clone, a plain
+#           checkout. Everything gitignored comes along as it is at that moment, local config
+#           such as .env included: if that is not wanted, use "off";
+#   "off":  always a plain checkout (nothing gitignored).
+clone = "auto"
+
 # [profiles.NAME]
 # agent = "claude"   # claude | agy
 # model = "opus"     # optional: passed as --model; left out, the CLI's own default

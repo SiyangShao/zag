@@ -77,6 +77,7 @@ zag 第一次加载插件时，zellij 会在一个浮动窗口里请你授权：
 boss = "opus"        # boss 用的 profile
 worker = "helium"    # zag new 不写 -p 时用的 profile
 approvals = "boss"   # worker 的权限确认框谁来回答："boss"（拿不准时交给你）| "user"
+clone = "auto"       # CoW 克隆主工作区以带上 gitignored 文件："auto" | "off"
 
 [profiles.opus]
 agent = "claude"     # claude | agy
@@ -95,6 +96,17 @@ use_for = "..."      # 可选：给 boss 看的用途说明
 `opus`（claude）做实现和审查，`carbon`、`neon`（agy）做跨文件 brainstorm 和核实，`helium`（agy）做执行。
 价格：carbon > opus > neon > helium。zag 不校验模型名和强度。模型和强度只通过启动参数设置：在会话里用
 `/model`、`/effort` 会改写 CLI 的全局设置，并行的 agent 会互相覆盖。
+
+### worktree CoW 克隆
+
+`zag new` 建 worktree 时，若配置 `clone = "auto"`（默认）且文件系统支持 CoW 克隆（Linux 上支持 reflink
+的 XFS、btrfs、bcachefs、ZFS 2.2+ 等，macOS 上 APFS），zag 会把主工作区整个 CoW 克隆过去（不占额外空间、
+几乎瞬间），再用 git 把 tracked 文件纠正成 base 提交的内容、删掉未跟踪的非 ignored 文件。结果：tracked
+文件和 base 完全一致（主工作区未提交的改动仍然看不到），而被 gitignore 的东西（构建产物/缓存、依赖目录、
+`.env` 之类本地配置）是派发那一刻主工作区里的一份独立副本，之后两边互不影响；未改动文件保留原 mtime，
+所以增量构建直接命中缓存，多个 worker 并行构建也不会争用同一个构建目录。文件系统不支持时自动退回普通
+git worktree（没有这些 ignored 文件），并打一行警告。设为 `clone = "off"` 可关闭。`zag diff` 和
+`zag merge` 依旧不含 gitignored 文件。
 
 ### 同一任务用多个模型
 
