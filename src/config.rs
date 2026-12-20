@@ -70,7 +70,11 @@ impl Profile {
             s.push_str(m);
         }
         if let Some(e) = &self.effort {
-            s.push_str(if self.model.is_some() { "/" } else { " effort=" });
+            s.push_str(if self.model.is_some() {
+                "/"
+            } else {
+                " effort="
+            });
             s.push_str(e);
         }
         s.push(')');
@@ -126,7 +130,10 @@ fn non_empty(s: String) -> Option<String> {
 
 fn check_agent(agent: &str, what: &str) -> Result<()> {
     if !AGENTS.contains(&agent) {
-        bail!("{what}: unknown agent {agent:?} (expected one of: {})", AGENTS.join(", "));
+        bail!(
+            "{what}: unknown agent {agent:?} (expected one of: {})",
+            AGENTS.join(", ")
+        );
     }
     Ok(())
 }
@@ -143,8 +150,15 @@ pub fn user_path() -> Option<PathBuf> {
 /// The main checkout of the repo `dir` is in, also from inside a linked worktree.
 pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
-        out.status.success().then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end()))
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end()))
     };
     let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     if common.file_name().is_some_and(|n| n == ".git") {
@@ -192,7 +206,8 @@ impl Config {
         for (source, text) in layers {
             c.layers.push((source.clone(), text.is_some()));
             let Some(text) = text else { continue };
-            let raw: RawConfig = toml::from_str(text).with_context(|| format!("parsing {source}"))?;
+            let raw: RawConfig =
+                toml::from_str(text).with_context(|| format!("parsing {source}"))?;
             if let Some(b) = raw.boss {
                 c.boss = b;
                 boss_src = source.clone();
@@ -203,13 +218,19 @@ impl Config {
             }
             if let Some(a) = raw.approvals {
                 if !APPROVALS.contains(&a.as_str()) {
-                    bail!("approvals = {a:?} in {source}: expected one of: {}", APPROVALS.join(", "));
+                    bail!(
+                        "approvals = {a:?} in {source}: expected one of: {}",
+                        APPROVALS.join(", ")
+                    );
                 }
                 c.approvals = a;
             }
             if let Some(m) = raw.clone {
                 if !CLONE.contains(&m.as_str()) {
-                    bail!("clone = {m:?} in {source}: expected one of: {}", CLONE.join(", "));
+                    bail!(
+                        "clone = {m:?} in {source}: expected one of: {}",
+                        CLONE.join(", ")
+                    );
                 }
                 c.clone = m;
             }
@@ -220,7 +241,10 @@ impl Config {
                 c.merge_profile(&name, rp, source)?;
             }
         }
-        for (key, name, src) in [("boss", &c.boss, &boss_src), ("worker", &c.worker, &worker_src)] {
+        for (key, name, src) in [
+            ("boss", &c.boss, &boss_src),
+            ("worker", &c.worker, &worker_src),
+        ] {
             if !c.profiles.contains_key(name) {
                 bail!("{key} = {name:?} (set in {src}): {}", c.unknown(name));
             }
@@ -241,8 +265,16 @@ impl Config {
             }
             // A new profile, or another agent: nothing carries over.
             _ => {
-                let agent = rp.agent.clone().with_context(|| format!("{what}: no agent (claude or agy)"))?;
-                let p = Profile { name: name.to_string(), agent, sources: vec![source.to_string()], ..Default::default() };
+                let agent = rp
+                    .agent
+                    .clone()
+                    .with_context(|| format!("{what}: no agent (claude or agy)"))?;
+                let p = Profile {
+                    name: name.to_string(),
+                    agent,
+                    sources: vec![source.to_string()],
+                    ..Default::default()
+                };
                 self.profiles.insert(name.to_string(), p);
                 self.profiles.get_mut(name).unwrap()
             }
@@ -264,7 +296,10 @@ impl Config {
 
     fn unknown(&self, name: &str) -> String {
         let names: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
-        format!("no profile named {name:?} (available: {})", names.join(", "))
+        format!(
+            "no profile named {name:?} (available: {})",
+            names.join(", ")
+        )
     }
 
     pub fn get(&self, name: &str) -> Result<&Profile> {
@@ -281,7 +316,11 @@ impl Config {
             (Some(name), _) => self.get(name)?.clone(),
             (None, Some(agent)) if *agent != self.get(default)?.agent => {
                 // Only the agent was asked for: its CLI's own defaults, not another agent's model.
-                Profile { name: agent.clone(), agent: agent.clone(), ..Default::default() }
+                Profile {
+                    name: agent.clone(),
+                    agent: agent.clone(),
+                    ..Default::default()
+                }
             }
             (None, _) => self.get(default)?.clone(),
         };
@@ -290,7 +329,12 @@ impl Config {
             && *a != p.agent
         {
             // Model names and flags of one CLI mean nothing to another.
-            p = Profile { name: p.name, agent: a.clone(), sources: p.sources, ..Default::default() };
+            p = Profile {
+                name: p.name,
+                agent: a.clone(),
+                sources: p.sources,
+                ..Default::default()
+            };
             changed = true;
         }
         if let Some(m) = &o.model {
@@ -311,12 +355,28 @@ impl Config {
     pub fn describe(&self) -> String {
         let mut out = String::from("config:\n");
         for (src, exists) in &self.layers {
-            out.push_str(&format!("  {src}{}\n", if *exists { "" } else { " (not found)" }));
+            out.push_str(&format!(
+                "  {src}{}\n",
+                if *exists { "" } else { " (not found)" }
+            ));
         }
-        out.push_str(&format!("boss: {}    worker (default for `zag new`): {}\n", self.boss, self.worker));
-        out.push_str(&format!("approvals (who answers workers' confirmation prompts): {}\n", self.approvals));
-        out.push_str(&format!("clone (CoW-clone gitignored build caches into new worktrees): {}\n", self.clone));
-        let x = if self.clone_exclude.is_empty() { "(none)".to_string() } else { self.clone_exclude.join(" ") };
+        out.push_str(&format!(
+            "boss: {}    worker (default for `zag new`): {}\n",
+            self.boss, self.worker
+        ));
+        out.push_str(&format!(
+            "approvals (who answers workers' confirmation prompts): {}\n",
+            self.approvals
+        ));
+        out.push_str(&format!(
+            "clone (CoW-clone gitignored build caches into new worktrees): {}\n",
+            self.clone
+        ));
+        let x = if self.clone_exclude.is_empty() {
+            "(none)".to_string()
+        } else {
+            self.clone_exclude.join(" ")
+        };
         out.push_str(&format!("clone_exclude (never cloned): {x}\n\n"));
         for p in self.profiles.values() {
             let mut marks = vec![];
@@ -326,7 +386,11 @@ impl Config {
             if p.name == self.worker {
                 marks.push("worker");
             }
-            let marks = if marks.is_empty() { String::new() } else { format!("  [default {}]", marks.join(", ")) };
+            let marks = if marks.is_empty() {
+                String::new()
+            } else {
+                format!("  [default {}]", marks.join(", "))
+            };
             out.push_str(&format!(
                 "{:<12} {:<7} model={:<20} effort={:<8}{marks}\n",
                 p.name,
@@ -347,9 +411,14 @@ impl Config {
 
     /// The profile table for the boss prompt (markdown).
     pub fn worker_table(&self) -> String {
-        let mut out = String::from("| profile | agent | model | effort | 用途 |\n|---|---|---|---|---|\n");
+        let mut out =
+            String::from("| profile | agent | model | effort | 用途 |\n|---|---|---|---|---|\n");
         for p in self.profiles.values() {
-            let name = if p.name == self.worker { format!("`{}`（默认）", p.name) } else { format!("`{}`", p.name) };
+            let name = if p.name == self.worker {
+                format!("`{}`（默认）", p.name)
+            } else {
+                format!("`{}`", p.name)
+            };
             out.push_str(&format!(
                 "| {name} | {} | {} | {} | {} |\n",
                 p.agent,
@@ -369,7 +438,13 @@ impl Config {
 /// `*` matches any run of bytes but `/`, `?` any one byte but `/`; nothing else is special.
 pub fn excluded(patterns: &[String], rel: &[u8]) -> bool {
     let components = || rel.split(|&b| b == b'/');
-    let prefixes = || rel.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(i, _)| &rel[..i]).chain([rel]);
+    let prefixes = || {
+        rel.iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'/')
+            .map(|(i, _)| &rel[..i])
+            .chain([rel])
+    };
     patterns.iter().any(|p| {
         let mut p = p.as_bytes();
         while let Some(q) = p.strip_suffix(b"/") {
@@ -416,7 +491,10 @@ fn glob(p: &[u8], s: &[u8]) -> bool {
 fn shell_words(args: &[String]) -> String {
     args.iter()
         .map(|a| {
-            if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_=./:,@+".contains(c)) {
+            if !a.is_empty()
+                && a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_=./:,@+".contains(c))
+            {
                 a.clone()
             } else {
                 format!("'{}'", a.replace('\'', "'\\''"))
@@ -438,9 +516,15 @@ pub fn init(project: bool) -> Result<()> {
     };
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let mut f = match std::fs::File::options().write(true).create_new(true).open(&path) {
+    let mut f = match std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!("{} already exists; not touching it", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("{} already exists; not touching it", path.display())
+        }
         Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
     };
     f.write_all(DEFAULT.as_bytes())?;
@@ -448,7 +532,11 @@ pub fn init(project: bool) -> Result<()> {
     if project {
         // Keep .zag/ out of git without touching the repo's own .gitignore.
         let ignore = dir.join(".gitignore");
-        match std::fs::File::options().write(true).create_new(true).open(&ignore) {
+        match std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&ignore)
+        {
             Ok(mut f) => {
                 f.write_all(b"*\n")?;
                 println!("wrote {}", ignore.display());
@@ -472,9 +560,19 @@ mod tests {
         Config::from_layers(&l)
     }
 
-    fn ov(profile: Option<&str>, agent: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Overrides {
+    fn ov(
+        profile: Option<&str>,
+        agent: Option<&str>,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Overrides {
         let s = |x: Option<&str>| x.map(String::from);
-        Overrides { profile: s(profile), agent: s(agent), model: s(model), effort: s(effort) }
+        Overrides {
+            profile: s(profile),
+            agent: s(agent),
+            model: s(model),
+            effort: s(effort),
+        }
     }
 
     #[test]
@@ -484,11 +582,17 @@ mod tests {
         assert_eq!(c.approvals, "boss");
         assert_eq!(c.clone, "auto");
         let claude = c.get("claude").unwrap();
-        assert_eq!((claude.model.as_ref(), claude.effort.as_ref()), (None, None));
+        assert_eq!(
+            (claude.model.as_ref(), claude.effort.as_ref()),
+            (None, None)
+        );
         assert!(claude.launch_args().is_empty());
         let neon = c.get("neon").unwrap();
         assert_eq!(neon.label(), "neon(agy gemini-4-neon/high)");
-        assert_eq!(neon.launch_args(), ["--model", "gemini-4-neon", "--effort", "high"]);
+        assert_eq!(
+            neon.launch_args(),
+            ["--model", "gemini-4-neon", "--effort", "high"]
+        );
         assert_eq!(neon.sources, [BUILTIN]);
         for n in ["claude", "agy", "opus", "carbon", "neon", "helium"] {
             assert!(c.get(n).unwrap().use_for.is_some(), "{n}");
@@ -512,9 +616,17 @@ mod tests {
 
     #[test]
     fn args_replaced_whole() {
-        let c = layers(&["[profiles.x]\nagent = \"claude\"\nargs = [\"a\", \"b\"]\n", "[profiles.x]\nargs = [\"c\"]\n"]).unwrap();
+        let c = layers(&[
+            "[profiles.x]\nagent = \"claude\"\nargs = [\"a\", \"b\"]\n",
+            "[profiles.x]\nargs = [\"c\"]\n",
+        ])
+        .unwrap();
         assert_eq!(c.get("x").unwrap().args, ["c"]);
-        let c = layers(&["[profiles.x]\nagent = \"claude\"\nargs = [\"a\"]\n", "[profiles.x]\nargs = []\n"]).unwrap();
+        let c = layers(&[
+            "[profiles.x]\nagent = \"claude\"\nargs = [\"a\"]\n",
+            "[profiles.x]\nargs = []\n",
+        ])
+        .unwrap();
         assert!(c.get("x").unwrap().args.is_empty());
     }
 
@@ -535,58 +647,145 @@ mod tests {
         assert_eq!((c.boss.as_str(), c.worker.as_str()), ("opus", "neon"));
 
         let e = layers(&["worker = \"nope\""]).unwrap_err().to_string();
-        assert!(e.contains("nope") && e.contains("layer0") && e.contains("available: agy, carbon"), "{e}");
-        let e = format!("{:#}", layers(&["[profiles.x]\nagent = \"codex\"\n"]).unwrap_err());
-        assert!(e.contains("codex") && e.contains("[profiles.x] in layer0"), "{e}");
-        let e = format!("{:#}", layers(&["[profiles.x]\nmodel = \"m\"\n"]).unwrap_err());
+        assert!(
+            e.contains("nope") && e.contains("layer0") && e.contains("available: agy, carbon"),
+            "{e}"
+        );
+        let e = format!(
+            "{:#}",
+            layers(&["[profiles.x]\nagent = \"codex\"\n"]).unwrap_err()
+        );
+        assert!(
+            e.contains("codex") && e.contains("[profiles.x] in layer0"),
+            "{e}"
+        );
+        let e = format!(
+            "{:#}",
+            layers(&["[profiles.x]\nmodel = \"m\"\n"]).unwrap_err()
+        );
         assert!(e.contains("no agent"), "{e}");
         let e = format!("{:#}", layers(&["boss = [1"]).unwrap_err());
         assert!(e.contains("parsing layer0"), "{e}");
-        let e = format!("{:#}", layers(&["[profiles.x]\nagent = \"claude\"\nmodle = \"m\"\n"]).unwrap_err());
+        let e = format!(
+            "{:#}",
+            layers(&["[profiles.x]\nagent = \"claude\"\nmodle = \"m\"\n"]).unwrap_err()
+        );
         assert!(e.contains("modle"), "{e}");
     }
 
     #[test]
     fn approvals() {
         assert_eq!(layers(&["approvals = \"user\""]).unwrap().approvals, "user");
-        assert_eq!(layers(&["approvals = \"user\"", "boss = \"opus\""]).unwrap().approvals, "user");
+        assert_eq!(
+            layers(&["approvals = \"user\"", "boss = \"opus\""])
+                .unwrap()
+                .approvals,
+            "user"
+        );
         let e = format!("{:#}", layers(&["approvals = \"auto\""]).unwrap_err());
-        assert!(e.contains("auto") && e.contains("layer0") && e.contains("boss, user"), "{e}");
-        assert!(layers(&["approvals = \"user\""]).unwrap().describe().contains("approvals (who answers workers' confirmation prompts): user"));
+        assert!(
+            e.contains("auto") && e.contains("layer0") && e.contains("boss, user"),
+            "{e}"
+        );
+        assert!(
+            layers(&["approvals = \"user\""])
+                .unwrap()
+                .describe()
+                .contains("approvals (who answers workers' confirmation prompts): user")
+        );
     }
 
     #[test]
     fn clone() {
         assert_eq!(layers(&["clone = \"off\""]).unwrap().clone, "off");
-        assert_eq!(layers(&["clone = \"off\"", "boss = \"opus\""]).unwrap().clone, "off");
+        assert_eq!(
+            layers(&["clone = \"off\"", "boss = \"opus\""])
+                .unwrap()
+                .clone,
+            "off"
+        );
         let e = format!("{:#}", layers(&["clone = \"always\""]).unwrap_err());
-        assert!(e.contains("always") && e.contains("layer0") && e.contains("auto, off"), "{e}");
-        assert!(layers(&["clone = \"off\""]).unwrap().describe().contains("clone (CoW-clone gitignored build caches into new worktrees): off"));
+        assert!(
+            e.contains("always") && e.contains("layer0") && e.contains("auto, off"),
+            "{e}"
+        );
+        assert!(
+            layers(&["clone = \"off\""])
+                .unwrap()
+                .describe()
+                .contains("clone (CoW-clone gitignored build caches into new worktrees): off")
+        );
     }
 
     #[test]
     fn clone_exclude_layers() {
         let c = layers(&[]).unwrap();
-        assert_eq!(c.clone_exclude, [".env", ".env.*", "*.pem", "*.key", "*.tfstate", "*.tfstate.*"]);
-        assert!(c.describe().contains("clone_exclude (never cloned): .env .env.* *.pem"));
+        assert_eq!(
+            c.clone_exclude,
+            [
+                ".env",
+                ".env.*",
+                "*.pem",
+                "*.key",
+                "*.tfstate",
+                "*.tfstate.*"
+            ]
+        );
+        assert!(
+            c.describe()
+                .contains("clone_exclude (never cloned): .env .env.* *.pem")
+        );
         // A later layer replaces the list whole; [] excludes nothing.
         let c = layers(&["clone_exclude = [\"a\", \"b\"]", "clone_exclude = [\"c\"]"]).unwrap();
         assert_eq!(c.clone_exclude, ["c"]);
-        let c = layers(&["clone_exclude = [\"a\"]", "clone_exclude = []", "boss = \"opus\""]).unwrap();
+        let c = layers(&[
+            "clone_exclude = [\"a\"]",
+            "clone_exclude = []",
+            "boss = \"opus\"",
+        ])
+        .unwrap();
         assert!(c.clone_exclude.is_empty());
-        assert!(c.describe().contains("clone_exclude (never cloned): (none)"));
+        assert!(
+            c.describe()
+                .contains("clone_exclude (never cloned): (none)")
+        );
         assert!(layers(&["clone_exclude = \"x\""]).is_err());
     }
 
     #[test]
     fn exclude_globs() {
-        let ex = |pats: &[&str], rel: &str| excluded(&pats.iter().map(|p| p.to_string()).collect::<Vec<_>>(), rel.as_bytes());
+        let ex = |pats: &[&str], rel: &str| {
+            excluded(
+                &pats.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                rel.as_bytes(),
+            )
+        };
         let d = layers(&[]).unwrap().clone_exclude;
         let dx = |rel: &str| excluded(&d, rel.as_bytes());
-        for yes in [".env", "app/.env", "sub/.env", ".env.local", "a/b/.env.prod", "key.pem", "x/tls.key", "terraform.tfstate", "t/terraform.tfstate.backup", "a/.env/b"] {
+        for yes in [
+            ".env",
+            "app/.env",
+            "sub/.env",
+            ".env.local",
+            "a/b/.env.prod",
+            "key.pem",
+            "x/tls.key",
+            "terraform.tfstate",
+            "t/terraform.tfstate.backup",
+            "a/.env/b",
+        ] {
             assert!(dx(yes), "{yes}");
         }
-        for no in ["target", ".envrc", "env", "a.env", "pem", "key.pem.d/x/y", "tfstate", "x.keys"] {
+        for no in [
+            "target",
+            ".envrc",
+            "env",
+            "a.env",
+            "pem",
+            "key.pem.d/x/y",
+            "tfstate",
+            "x.keys",
+        ] {
             assert!(!dx(no), "{no}");
         }
         // No `/`: any component, so a directory takes what is under it along.
@@ -633,49 +832,90 @@ mod tests {
 
     #[test]
     fn missing_layers_are_skipped() {
-        let c = Config::from_layers(&[(BUILTIN.into(), Some(DEFAULT.into())), ("u".into(), None)]).unwrap();
-        assert_eq!(c.layers, [(BUILTIN.to_string(), true), ("u".to_string(), false)]);
+        let c = Config::from_layers(&[(BUILTIN.into(), Some(DEFAULT.into())), ("u".into(), None)])
+            .unwrap();
+        assert_eq!(
+            c.layers,
+            [(BUILTIN.to_string(), true), ("u".to_string(), false)]
+        );
     }
 
     #[test]
     fn resolve_profile_flag() {
         let c = layers(&[]).unwrap();
-        assert_eq!(c.resolve(&c.worker, &ov(Some("neon"), None, None, None)).unwrap(), *c.get("neon").unwrap());
-        let e = c.resolve(&c.worker, &ov(Some("nope"), None, None, None)).unwrap_err().to_string();
+        assert_eq!(
+            c.resolve(&c.worker, &ov(Some("neon"), None, None, None))
+                .unwrap(),
+            *c.get("neon").unwrap()
+        );
+        let e = c
+            .resolve(&c.worker, &ov(Some("nope"), None, None, None))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("nope") && e.contains("helium"), "{e}");
         // No flags: the default.
-        assert_eq!(c.resolve("opus", &ov(None, None, None, None)).unwrap(), *c.get("opus").unwrap());
+        assert_eq!(
+            c.resolve("opus", &ov(None, None, None, None)).unwrap(),
+            *c.get("opus").unwrap()
+        );
     }
 
     #[test]
     fn resolve_agent_only() {
         let c = layers(&["worker = \"opus\""]).unwrap();
         // Another agent than the default worker's: that agent with nothing else.
-        let p = c.resolve(&c.worker, &ov(None, Some("agy"), None, None)).unwrap();
-        assert_eq!((p.agent.as_str(), p.model.as_ref(), p.effort.as_ref()), ("agy", None, None));
+        let p = c
+            .resolve(&c.worker, &ov(None, Some("agy"), None, None))
+            .unwrap();
+        assert_eq!(
+            (p.agent.as_str(), p.model.as_ref(), p.effort.as_ref()),
+            ("agy", None, None)
+        );
         assert!(p.args.is_empty());
         // The default worker's own agent: the default worker.
-        let p = c.resolve(&c.worker, &ov(None, Some("claude"), None, None)).unwrap();
+        let p = c
+            .resolve(&c.worker, &ov(None, Some("claude"), None, None))
+            .unwrap();
         assert_eq!(p, *c.get("opus").unwrap());
-        assert!(c.resolve(&c.worker, &ov(None, Some("codex"), None, None)).is_err());
+        assert!(
+            c.resolve(&c.worker, &ov(None, Some("codex"), None, None))
+                .is_err()
+        );
     }
 
     #[test]
     fn resolve_single_overrides() {
         let c = layers(&["[profiles.neon]\nargs = [\"--x\"]\n"]).unwrap();
         // --agent that changes a -p profile's agent drops its model, effort and args.
-        let p = c.resolve(&c.worker, &ov(Some("neon"), Some("claude"), None, None)).unwrap();
-        assert_eq!((p.agent.as_str(), p.model.as_ref(), p.effort.as_ref()), ("claude", None, None));
+        let p = c
+            .resolve(&c.worker, &ov(Some("neon"), Some("claude"), None, None))
+            .unwrap();
+        assert_eq!(
+            (p.agent.as_str(), p.model.as_ref(), p.effort.as_ref()),
+            ("claude", None, None)
+        );
         assert!(p.args.is_empty());
         // ...then --model / --effort apply on top.
-        let p = c.resolve(&c.worker, &ov(Some("neon"), Some("claude"), Some("sonnet"), Some("low"))).unwrap();
+        let p = c
+            .resolve(
+                &c.worker,
+                &ov(Some("neon"), Some("claude"), Some("sonnet"), Some("low")),
+            )
+            .unwrap();
         assert_eq!(p.launch_args(), ["--model", "sonnet", "--effort", "low"]);
         // Same agent: nothing dropped.
-        let p = c.resolve(&c.worker, &ov(Some("neon"), Some("agy"), None, Some("low"))).unwrap();
-        assert_eq!(p.launch_args(), ["--model", "gemini-4-neon", "--effort", "low", "--x"]);
+        let p = c
+            .resolve(&c.worker, &ov(Some("neon"), Some("agy"), None, Some("low")))
+            .unwrap();
+        assert_eq!(
+            p.launch_args(),
+            ["--model", "gemini-4-neon", "--effort", "low", "--x"]
+        );
         assert_eq!(p.sources.last().unwrap(), "command line");
         // --model "" means no --model.
-        let p = c.resolve(&c.worker, &ov(Some("neon"), None, Some(""), None)).unwrap();
+        let p = c
+            .resolve(&c.worker, &ov(Some("neon"), None, Some(""), None))
+            .unwrap();
         assert_eq!(p.launch_args(), ["--effort", "high", "--x"]);
         assert_eq!(p.label(), "neon(agy effort=high)");
     }
@@ -685,7 +925,13 @@ mod tests {
         let c = layers(&[]).unwrap();
         let p = c.get("carbon").unwrap();
         let back: Profile = serde_json::from_str(&serde_json::to_string(p).unwrap()).unwrap();
-        assert_eq!(Profile { sources: p.sources.clone(), ..back }, *p);
+        assert_eq!(
+            Profile {
+                sources: p.sources.clone(),
+                ..back
+            },
+            *p
+        );
     }
 
     #[test]
@@ -693,16 +939,57 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zag-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let git = |d: &Path, a: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(d).args(a).output().unwrap().status.success());
+        let git = |d: &Path, a: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(d)
+                    .args(a)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            )
+        };
         git(&dir, &["init", "-q", "-b", "main"]);
-        git(&dir, &["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"]);
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        );
         let wt = dir.with_extension("wt");
         let _ = std::fs::remove_dir_all(&wt);
-        git(&dir, &["worktree", "add", "-q", "--detach", &wt.display().to_string()]);
+        git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt.display().to_string(),
+            ],
+        );
         std::fs::create_dir_all(wt.join("sub")).unwrap();
         let main = dir.canonicalize().unwrap();
-        assert_eq!(main_checkout(&wt.join("sub")).map(|p| p.canonicalize().unwrap()), Some(main.clone()));
-        assert_eq!(main_checkout(&dir).map(|p| p.canonicalize().unwrap()), Some(main));
+        assert_eq!(
+            main_checkout(&wt.join("sub")).map(|p| p.canonicalize().unwrap()),
+            Some(main.clone())
+        );
+        assert_eq!(
+            main_checkout(&dir).map(|p| p.canonicalize().unwrap()),
+            Some(main)
+        );
         let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&dir);
     }

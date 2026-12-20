@@ -14,33 +14,57 @@ use std::process::{Command, Stdio};
 
 /// Absolute path of this binary: panes zellij spawns may not have it on PATH.
 pub fn zag_bin() -> String {
-    std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "zag".into())
+    std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "zag".into())
 }
 
 /// Commands zellij spawns get the zellij server's environment, whose PATH may be much thinner than
 /// ours (e.g. no ~/.cargo/bin). Every pane zag starts runs `env PATH=<ours> zag ...`.
 fn via_zag(args: &[&str]) -> Vec<String> {
-    let mut v = vec!["env".to_string(), format!("PATH={}", std::env::var("PATH").unwrap_or_default()), zag_bin()];
+    let mut v = vec![
+        "env".to_string(),
+        format!("PATH={}", std::env::var("PATH").unwrap_or_default()),
+        zag_bin(),
+    ];
     v.extend(args.iter().map(|s| s.to_string()));
     v
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8_lossy(&git_bytes(dir, args)?).trim_end().to_string())
+    Ok(String::from_utf8_lossy(&git_bytes(dir, args)?)
+        .trim_end()
+        .to_string())
 }
 
 /// `git`, stdout byte-for-byte (patches may hold binary hunks and non-UTF-8 text).
 fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git").arg("--no-optional-locks").arg("-C").arg(dir).args(args).output()?;
+    let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()?;
     if !out.status.success() {
-        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     Ok(out.stdout)
 }
 
 fn repo_top() -> Result<(PathBuf, String)> {
-    let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"]).context("run zag inside a git repo")?);
-    let name = top.file_name().context("repo has no name")?.to_string_lossy().to_string();
+    let top = PathBuf::from(
+        git(Path::new("."), &["rev-parse", "--show-toplevel"])
+            .context("run zag inside a git repo")?,
+    );
+    let name = top
+        .file_name()
+        .context("repo has no name")?
+        .to_string_lossy()
+        .to_string();
     Ok((top, name))
 }
 
@@ -51,18 +75,25 @@ pub fn up(no_focus: bool, profile: &Profile) -> Result<()> {
     let top_s = top.display().to_string();
     let tab = format!("zag:{repo}");
     let profile_json = serde_json::to_string(profile)?;
-    let boss_cmd = |name: &str| via_zag(&["_run", name, "--profile", &profile_json, "--role", "boss"]);
+    let boss_cmd =
+        |name: &str| via_zag(&["_run", name, "--profile", &profile_json, "--role", "boss"]);
 
     if let Some((session, _)) = zellij::me() {
         // One session may hold the bosses of several repos; each needs a name of its own, or the
         // second would take `boss` away from the first (aliases are unique per session).
         let store = Store::open(&session)?;
-        let live: Vec<String> = zellij::list_panes(&session)?.iter().filter(|p| !p.exited).map(|p| p.key()).collect();
+        let live: Vec<String> = zellij::list_panes(&session)?
+            .iter()
+            .filter(|p| !p.exited)
+            .map(|p| p.key())
+            .collect();
         let taken = |n: &str| store.by_alias(n).is_ok_and(|(k, _)| live.contains(&k));
         let name = ["boss".to_string(), format!("boss-{repo}")]
             .into_iter()
             .find(|n| !taken(n))
-            .with_context(|| format!("both `boss` and `boss-{repo}` are open in this session (see `zag ls`)"))?;
+            .with_context(|| {
+                format!("both `boss` and `boss-{repo}` are open in this session (see `zag ls`)")
+            })?;
         zellij::new_tab_cmd(&session, &tab, &top_s, &boss_cmd(&name), no_focus)?;
         println!("opened tab {tab}: {name} {}", profile.label());
         return Ok(());
@@ -72,10 +103,17 @@ pub fn up(no_focus: bool, profile: &Profile) -> Result<()> {
     let exists = Command::new("zellij")
         .args(["list-sessions", "--short", "--no-formatting"])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == session))
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == session)
+        })
         .unwrap_or(false);
     if !exists {
-        let ok = Command::new("zellij").args(["attach", "--create-background", &session]).status()?.success();
+        let ok = Command::new("zellij")
+            .args(["attach", "--create-background", &session])
+            .status()?
+            .success();
         if !ok {
             bail!("could not create zellij session {session}");
         }
@@ -98,7 +136,10 @@ pub struct RunArgs {
 pub fn run_agent(a: RunArgs) -> Result<()> {
     let (session, me) = zellij::me().context("not inside a zellij pane")?;
     let store = Store::open(&session)?;
-    let cwd = std::env::current_dir()?.canonicalize()?.display().to_string();
+    let cwd = std::env::current_dir()?
+        .canonicalize()?
+        .display()
+        .to_string();
     {
         let _lock = store.lock()?;
         store.set_alias(&me, &a.name)?;
@@ -118,7 +159,18 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
     // Load the plugin (the boss pane is where the first-time permission prompt shows) and register.
     let registered = plugin::ensure(&session).and_then(|_| {
         let worktree = (a.role == "worker").then_some(cwd.as_str());
-        plugin::call(&session, "register", &plugin::agent_json(&me, &a.name, &a.role, a.boss.as_deref(), worktree, Some(&a.profile.label())))
+        plugin::call(
+            &session,
+            "register",
+            &plugin::agent_json(
+                &me,
+                &a.name,
+                &a.role,
+                a.boss.as_deref(),
+                worktree,
+                Some(&a.profile.label()),
+            ),
+        )
     });
     if let Err(e) = registered {
         eprintln!("zag: warning: {e:#}");
@@ -128,7 +180,11 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
     let zag = zag_bin();
     let branch = format!("zag/{}", a.name);
     // The plugin labels messages with the sender's first alias, else its pane key; match that.
-    let boss = a.boss.as_deref().map(|b| store.alias_of(b).unwrap_or_else(|| b.to_string())).unwrap_or_else(|| "boss".into());
+    let boss = a
+        .boss
+        .as_deref()
+        .map(|b| store.alias_of(b).unwrap_or_else(|| b.to_string()))
+        .unwrap_or_else(|| "boss".into());
     let p = &a.profile;
     let rules = if a.role == "boss" {
         // Read now, from the boss's checkout: the profiles it can hand out.
@@ -156,7 +212,13 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
             let prompt_dir = store.write_prompt(&me, &rules)?.display().to_string();
             let git_common = git_common_dir(Path::new(&cwd)).context("resolving git common dir")?;
             let mut c = Command::new("agy");
-            c.args(agy_worker_args(p, &cwd, &git_common, &prompt_dir, a.prompt.as_deref()));
+            c.args(agy_worker_args(
+                p,
+                &cwd,
+                &git_common,
+                &prompt_dir,
+                a.prompt.as_deref(),
+            ));
             c
         }
         ("agy", "boss") => {
@@ -175,7 +237,10 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
 
 /// Absolute path to the repo's git common dir (the main repo's `.git`), for linked worktrees.
 fn git_common_dir(dir: &Path) -> Result<String> {
-    let raw = git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let raw = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
     let p = PathBuf::from(&raw);
     Ok(p.canonicalize().unwrap_or(p).display().to_string())
 }
@@ -184,7 +249,13 @@ fn git_common_dir(dir: &Path) -> Result<String> {
 /// Rules enter system instructions via `--add-dir <prompt_dir>` (`GEMINI.md`); the main repo's
 /// `.git` common dir is added so git works inside the linked-worktree sandbox without exposing the
 /// main checkout. Trust is granted for this session only, nothing is saved.
-fn agy_worker_args(p: &Profile, worktree: &str, git_common_dir: &str, prompt_dir: &str, prompt: Option<&str>) -> Vec<String> {
+fn agy_worker_args(
+    p: &Profile,
+    worktree: &str,
+    git_common_dir: &str,
+    prompt_dir: &str,
+    prompt: Option<&str>,
+) -> Vec<String> {
     let settings = serde_json::json!({
         "trustedWorkspaces": [worktree, git_common_dir, prompt_dir],
     })
@@ -232,8 +303,20 @@ fn agy_boss_args(p: &Profile, cwd: &str, prompt_dir: &str, zag_bin: &str) -> Vec
 }
 
 /// Start a worker. Workers live in a background tab of their own, stacked; the first one opens it.
-pub fn new(store: &Store, session: &str, me: &str, name: &str, profile: &Profile, base: &str, prompt: &str) -> Result<()> {
-    let live: Vec<String> = zellij::list_panes(session)?.iter().filter(|p| !p.exited).map(|p| p.key()).collect();
+pub fn new(
+    store: &Store,
+    session: &str,
+    me: &str,
+    name: &str,
+    profile: &Profile,
+    base: &str,
+    prompt: &str,
+) -> Result<()> {
+    let live: Vec<String> = zellij::list_panes(session)?
+        .iter()
+        .filter(|p| !p.exited)
+        .map(|p| p.key())
+        .collect();
     let stale = match store.by_alias(name) {
         Ok((key, _)) if live.contains(&key) => bail!("{name:?} is already taken by a live pane"),
         Ok((key, _)) => Some(key),
@@ -241,13 +324,21 @@ pub fn new(store: &Store, session: &str, me: &str, name: &str, profile: &Profile
     };
     let (top, repo) = repo_top()?;
     let top_s = top.display().to_string();
-    let wt = top.parent().context("repo has no parent")?.join(format!("{repo}.wt")).join(name);
+    let wt = top
+        .parent()
+        .context("repo has no parent")?
+        .join(format!("{repo}.wt"))
+        .join(name);
     let wt_s = wt.display().to_string();
     let base_sha = git(&top, &["rev-parse", base])?;
     let branch = format!("zag/{name}");
     let cfg = Config::load(&top)?;
     git(&top, &["worktree", "add", "-b", &branch, &wt_s, &base_sha])?;
-    let seeded = if cfg.clone == "off" { String::new() } else { seed_caches(&top, &wt, &base_sha, &cfg.clone_exclude, cow_copy) };
+    let seeded = if cfg.clone == "off" {
+        String::new()
+    } else {
+        seed_caches(&top, &wt, &base_sha, &cfg.clone_exclude, cow_copy)
+    };
     // Only now drop the dead pane's record: if the worktree could not be made (its old worktree or
     // branch is still there), the record is what `zag merge` / `zag rm` need to deal with them.
     if let Some(key) = stale {
@@ -256,19 +347,37 @@ pub fn new(store: &Store, session: &str, me: &str, name: &str, profile: &Profile
 
     let profile_json = serde_json::to_string(profile)?;
     let cmd = via_zag(&[
-        "_run", name, "--profile", &profile_json, "--role", "worker", "--boss", me, "--base", &base_sha, "--repo", &top_s, "--", prompt,
+        "_run",
+        name,
+        "--profile",
+        &profile_json,
+        "--role",
+        "worker",
+        "--boss",
+        me,
+        "--base",
+        &base_sha,
+        "--repo",
+        &top_s,
+        "--",
+        prompt,
     ]);
     // A live worker of this boss to stack onto, if any.
     let sibling = store
         .panes()?
         .into_iter()
-        .find(|(k, r)| live.contains(k) && r.role.as_deref() == Some("worker") && r.boss.as_deref() == Some(me))
+        .find(|(k, r)| {
+            live.contains(k) && r.role.as_deref() == Some("worker") && r.boss.as_deref() == Some(me)
+        })
         .map(|(k, _)| k);
     let key = match sibling {
         Some(sib) => zellij::new_pane_stacked(session, &sib, name, &wt_s, &cmd)?,
         None => zellij::new_tab_pane(session, &format!("zag-workers:{repo}"), name, &wt_s, &cmd)?,
     };
-    println!("{name}: {} worker in {key}, worktree {wt_s}{seeded}", profile.label());
+    println!(
+        "{name}: {} worker in {key}, worktree {wt_s}{seeded}",
+        profile.label()
+    );
     Ok(())
 }
 
@@ -286,7 +395,13 @@ fn rel_path(rel: &[u8]) -> &Path {
 /// as in `top` the mtimes they have there, so builds in `wt` find their caches as fresh as in
 /// `top`. `wt` is a plain worktree just checked out at `base_sha`. Best-effort: anything that goes
 /// wrong is a warning, never a failure. Returns a note for `zag new`'s output, or "".
-fn seed_caches(top: &Path, wt: &Path, base_sha: &str, exclude: &[String], copy: impl Fn(&Path, &Path) -> Result<()>) -> String {
+fn seed_caches(
+    top: &Path,
+    wt: &Path,
+    base_sha: &str,
+    exclude: &[String],
+    copy: impl Fn(&Path, &Path) -> Result<()>,
+) -> String {
     let copied = match copy_ignored(top, wt, exclude, &copy) {
         Ok(n) => n,
         Err(e) => {
@@ -298,15 +413,35 @@ fn seed_caches(top: &Path, wt: &Path, base_sha: &str, exclude: &[String], copy: 
         return String::new();
     }
     if let Err(e) = carry_mtimes(top, wt, base_sha) {
-        eprintln!("zag: warning: build caches copied, but tracked files keep fresh mtimes (builds may redo work): {e:#}");
+        eprintln!(
+            "zag: warning: build caches copied, but tracked files keep fresh mtimes (builds may redo work): {e:#}"
+        );
     }
-    format!(" (build caches: {copied} {} CoW-cloned)", if copied == 1 { "entry" } else { "entries" })
+    format!(
+        " (build caches: {copied} {} CoW-cloned)",
+        if copied == 1 { "entry" } else { "entries" }
+    )
 }
 
 /// Copy what `git ls-files -o -i --directory` lists in `top`, minus `exclude` and what `wt`'s own
 /// ignore rules do not ignore, into `wt`. Returns how many entries were copied.
-fn copy_ignored(top: &Path, wt: &Path, exclude: &[String], copy: &impl Fn(&Path, &Path) -> Result<()>) -> Result<usize> {
-    let listed = git_bytes(top, &["ls-files", "-z", "-o", "-i", "--exclude-standard", "--directory"])?;
+fn copy_ignored(
+    top: &Path,
+    wt: &Path,
+    exclude: &[String],
+    copy: &impl Fn(&Path, &Path) -> Result<()>,
+) -> Result<usize> {
+    let listed = git_bytes(
+        top,
+        &[
+            "ls-files",
+            "-z",
+            "-o",
+            "-i",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )?;
     let tracked_out = git_bytes(wt, &["ls-files", "-z"])?;
     let tracked: HashSet<&[u8]> = nul_split(&tracked_out).collect();
     let tracked_dirs: HashSet<&[u8]> = tracked.iter().flat_map(|p| dir_prefixes(p)).collect();
@@ -318,7 +453,10 @@ fn copy_ignored(top: &Path, wt: &Path, exclude: &[String], copy: &impl Fn(&Path,
             None => (e, false),
         };
         // Before check-ignore, which dies on a path beyond a symlink or inside a submodule.
-        if !rel.is_empty() && !crate::config::excluded(exclude, rel) && slot_free(wt, rel, &tracked, &tracked_dirs) {
+        if !rel.is_empty()
+            && !crate::config::excluded(exclude, rel)
+            && slot_free(wt, rel, &tracked, &tracked_dirs)
+        {
             entries.push((rel, dir));
         }
     }
@@ -339,9 +477,15 @@ fn copy_ignored(top: &Path, wt: &Path, exclude: &[String], copy: &impl Fn(&Path,
         input.push(0);
     }
     let ignored_out = check_ignore(wt, input)?;
-    let ignored: HashSet<&[u8]> = nul_split(&ignored_out).map(|p| p.strip_prefix(b"./").unwrap_or(p)).collect();
+    let ignored: HashSet<&[u8]> = nul_split(&ignored_out)
+        .map(|p| p.strip_prefix(b"./").unwrap_or(p))
+        .collect();
     entries.retain(|(rel, dir)| {
-        let key = if *dir { [*rel, b"/"].concat() } else { rel.to_vec() };
+        let key = if *dir {
+            [*rel, b"/"].concat()
+        } else {
+            rel.to_vec()
+        };
         ignored.contains(key.as_slice())
     });
     if entries.is_empty() {
@@ -351,15 +495,17 @@ fn copy_ignored(top: &Path, wt: &Path, exclude: &[String], copy: &impl Fn(&Path,
     // A non-empty tracked file: where cloning is not supported, finding out on one small file is
     // quick, and an empty file may "clone" even where nothing else can.
     let top_tracked = git_bytes(top, &["ls-files", "-z"])?;
-    let probe = nul_split(&top_tracked).map(|p| top.join(rel_path(p))).find(|p| {
-        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
-    });
+    let probe = nul_split(&top_tracked)
+        .map(|p| top.join(rel_path(p)))
+        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0));
     if let Some(src) = probe {
         let dst = wt.join(format!(".zag-cow-probe-{}", std::process::id()));
         let res = copy(&src, &dst);
         let _ = std::fs::remove_file(&dst);
         if let Err(e) = res {
-            eprintln!("zag: no CoW clone on this filesystem ({e:#}); worker starts without build caches");
+            eprintln!(
+                "zag: no CoW clone on this filesystem ({e:#}); worker starts without build caches"
+            );
             return Ok(0);
         }
     }
@@ -371,7 +517,9 @@ fn copy_ignored(top: &Path, wt: &Path, exclude: &[String], copy: &impl Fn(&Path,
         // Missing ancestors, deepest first: to take away again if this entry fails.
         let mut created = vec![];
         let mut a = dst.parent().unwrap_or(wt);
-        while a != wt && matches!(std::fs::symlink_metadata(a), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        while a != wt
+            && matches!(std::fs::symlink_metadata(a), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
             created.push(a.to_path_buf());
             a = a.parent().unwrap_or(wt);
         }
@@ -413,14 +561,22 @@ fn copy_ignored(top: &Path, wt: &Path, exclude: &[String], copy: &impl Fn(&Path,
 
 /// The strict directory prefixes of `rel`: `a`, `a/b` for `a/b/c`.
 fn dir_prefixes(rel: &[u8]) -> impl Iterator<Item = &[u8]> {
-    rel.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(i, _)| &rel[..i])
+    rel.iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'/')
+        .map(|(i, _)| &rel[..i])
 }
 
 /// Whether `rel` can be copied into `wt` as a new entry: the base tracks nothing at or under it
 /// (a sparse checkout leaves tracked paths off the disk, and check-ignore may still call them
 /// ignored), nothing is there yet, and every ancestor that is there is a real directory, not a
 /// symlink, a file or a submodule.
-fn slot_free(wt: &Path, rel: &[u8], tracked: &HashSet<&[u8]>, tracked_dirs: &HashSet<&[u8]>) -> bool {
+fn slot_free(
+    wt: &Path,
+    rel: &[u8],
+    tracked: &HashSet<&[u8]>,
+    tracked_dirs: &HashSet<&[u8]>,
+) -> bool {
     if tracked.contains(rel) || tracked_dirs.contains(rel) {
         return false;
     }
@@ -454,7 +610,10 @@ fn check_ignore(wt: &Path, input: Vec<u8>) -> Result<Vec<u8>> {
     let out = child.wait_with_output()?;
     // 1: none of them is ignored.
     if !matches!(out.status.code(), Some(0 | 1)) {
-        bail!("git check-ignore failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "git check-ignore failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     if !matches!(writer.join(), Ok(Ok(()))) {
         bail!("feeding git check-ignore failed");
@@ -469,8 +628,15 @@ fn check_ignore(wt: &Path, input: Vec<u8>) -> Result<Vec<u8>> {
 fn carry_mtimes(top: &Path, wt: &Path, base_sha: &str) -> Result<()> {
     // `git diff` refreshes the index and writes it back, even with --no-optional-locks: give it a
     // copy of the checkout's, so the checkout is left exactly as it was.
-    let index_of = |dir: &Path| git(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).map(PathBuf::from);
-    let tmp = TempIndex(index_of(wt)?.with_file_name(format!("zag-seed-index-{}", std::process::id())));
+    let index_of = |dir: &Path| {
+        git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        )
+        .map(PathBuf::from)
+    };
+    let tmp =
+        TempIndex(index_of(wt)?.with_file_name(format!("zag-seed-index-{}", std::process::id())));
     let _ = std::fs::remove_file(&tmp.0);
     let index = index_of(top)?;
     // No index (say a `--no-checkout` worktree): git starts from an empty one, everything counts
@@ -480,9 +646,17 @@ fn carry_mtimes(top: &Path, wt: &Path, base_sha: &str) -> Result<()> {
         // With the original's mtime: git trusts an entry's stat data only if it is older than
         // the index, and checks the content of the rest ("racy git").
         let mtime = std::fs::metadata(&index)?.modified()?;
-        std::fs::File::options().write(true).open(&tmp.0)?.set_modified(mtime)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp.0)?
+            .set_modified(mtime)?;
     }
-    let (ok, changed_out, msg) = git_run(top, &["diff", "-z", "--name-only", "--no-renames", base_sha, "--"], Some(&tmp.0), None)?;
+    let (ok, changed_out, msg) = git_run(
+        top,
+        &["diff", "-z", "--name-only", "--no-renames", base_sha, "--"],
+        Some(&tmp.0),
+        None,
+    )?;
     if !ok {
         bail!("git diff failed: {msg}");
     }
@@ -490,7 +664,10 @@ fn carry_mtimes(top: &Path, wt: &Path, base_sha: &str) -> Result<()> {
     let tracked = git_bytes(wt, &["ls-files", "-z"])?;
     for p in nul_split(&tracked).filter(|p| !changed.contains(p)) {
         let (t, w) = (top.join(rel_path(p)), wt.join(rel_path(p)));
-        let (Ok(tm), Ok(wm)) = (std::fs::symlink_metadata(&t), std::fs::symlink_metadata(&w)) else { continue };
+        let (Ok(tm), Ok(wm)) = (std::fs::symlink_metadata(&t), std::fs::symlink_metadata(&w))
+        else {
+            continue;
+        };
         // The size check catches what the diff cannot see (skip-worktree, assume-unchanged).
         if !tm.is_file() || !wm.is_file() || tm.len() != wm.len() {
             continue;
@@ -506,7 +683,9 @@ fn carry_mtimes(top: &Path, wt: &Path, base_sha: &str) -> Result<()> {
 /// caches may hold read-only directories. Never follows a symlink. Best-effort.
 fn make_writable(p: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(m) = std::fs::symlink_metadata(p) else { return };
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return;
+    };
     if !m.is_dir() {
         return;
     }
@@ -527,30 +706,52 @@ fn make_writable(p: &Path) {
 /// something else by now.
 fn remove_worktree(repo: &Path, wt: &Path) -> Result<()> {
     if !is_linked_worktree(repo, wt)? {
-        bail!("{} is not a linked worktree of {}; not touching it", wt.display(), repo.display());
+        bail!(
+            "{} is not a linked worktree of {}; not touching it",
+            wt.display(),
+            repo.display()
+        );
     }
-    let Err(e) = git(repo, &["worktree", "remove", "--force", &wt.display().to_string()]) else { return Ok(()) };
+    let Err(e) = git(
+        repo,
+        &["worktree", "remove", "--force", &wt.display().to_string()],
+    ) else {
+        return Ok(());
+    };
     make_writable(wt);
-    std::fs::remove_dir_all(wt).with_context(|| format!("{e:#}; then removing {}", wt.display()))?;
+    std::fs::remove_dir_all(wt)
+        .with_context(|| format!("{e:#}; then removing {}", wt.display()))?;
     git(repo, &["worktree", "prune"]).map(drop)
 }
 
 /// Whether `wt` is one of `repo`'s linked worktrees (not its main checkout), going by
 /// `git worktree list`, paths compared canonicalized.
 fn is_linked_worktree(repo: &Path, wt: &Path) -> Result<bool> {
-    let want = wt.canonicalize().with_context(|| format!("resolving {}", wt.display()))?;
+    let want = wt
+        .canonicalize()
+        .with_context(|| format!("resolving {}", wt.display()))?;
     let list = git_bytes(repo, &["worktree", "list", "--porcelain", "-z"])?;
     Ok(nul_split(&list)
         .filter_map(|f| f.strip_prefix(b"worktree "))
         .skip(1) // the main checkout comes first
-        .any(|p| Path::new(OsStr::from_bytes(p)).canonicalize().is_ok_and(|c| c == want)))
+        .any(|p| {
+            Path::new(OsStr::from_bytes(p))
+                .canonicalize()
+                .is_ok_and(|c| c == want)
+        }))
 }
 
 /// Copy-on-write copy of `src` (a file, a symlink or a whole directory) to `dst`, which must not
 /// exist, keeping mtimes, modes and symlinks. Fails where the filesystem cannot clone.
 #[cfg(target_os = "linux")]
 fn cow_copy(src: &Path, dst: &Path) -> Result<()> {
-    let out = Command::new("cp").arg("-a").arg("--reflink=always").arg("--").arg(src).arg(dst).output()?;
+    let out = Command::new("cp")
+        .arg("-a")
+        .arg("--reflink=always")
+        .arg("--")
+        .arg(src)
+        .arg(dst)
+        .output()?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         bail!("{}", err.lines().next().unwrap_or("cp failed").trim());
@@ -566,10 +767,17 @@ fn cow_copy(src: &Path, dst: &Path) -> Result<()> {
         fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
     }
     const CLONE_NOFOLLOW: u32 = 1;
-    let (s, d) = (CString::new(src.as_os_str().as_bytes())?, CString::new(dst.as_os_str().as_bytes())?);
+    let (s, d) = (
+        CString::new(src.as_os_str().as_bytes())?,
+        CString::new(dst.as_os_str().as_bytes())?,
+    );
     // SAFETY: both are NUL-terminated strings that outlive the call. A directory is cloned whole.
     if unsafe { clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } != 0 {
-        bail!("clonefile {}: {}", src.display(), std::io::Error::last_os_error());
+        bail!(
+            "clonefile {}: {}",
+            src.display(),
+            std::io::Error::last_os_error()
+        );
     }
     Ok(())
 }
@@ -579,7 +787,10 @@ fn cow_copy(_: &Path, _: &Path) -> Result<()> {
     bail!("not supported on this system")
 }
 
-fn worker(store: &Store, name: &str) -> Result<(String, crate::store::PaneRecord, PathBuf, PathBuf, String)> {
+fn worker(
+    store: &Store,
+    name: &str,
+) -> Result<(String, crate::store::PaneRecord, PathBuf, PathBuf, String)> {
     let (key, rec) = store.by_alias(name)?;
     if rec.role.as_deref() != Some("worker") {
         bail!("{name:?} is not a worker");
@@ -593,7 +804,14 @@ fn worker(store: &Store, name: &str) -> Result<(String, crate::store::PaneRecord
 /// `git diff` flags for a patch that `git apply` takes back whatever the user's config says
 /// (`diff.noprefix` would make apply's -p1 strip a real directory; external diffs and textconv
 /// would produce text that is not the file).
-const PATCH_FLAGS: &[&str] = &["--binary", "--color=never", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/"];
+const PATCH_FLAGS: &[&str] = &[
+    "--binary",
+    "--color=never",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+];
 
 /// The worker's whole change vs. where it branched: committed, uncommitted and new files,
 /// minus its report file.
@@ -618,21 +836,38 @@ pub fn diff(store: &Store, name: &str) -> Result<()> {
 
 /// Run `git -C repo args`, optionally against another index file and with `input` on stdin.
 /// Returns success, stdout, and stdout+stderr for messages.
-fn git_run(repo: &Path, args: &[&str], index: Option<&Path>, input: Option<&[u8]>) -> Result<(bool, Vec<u8>, String)> {
+fn git_run(
+    repo: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<&[u8]>,
+) -> Result<(bool, Vec<u8>, String)> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo).args(args);
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
-    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
-    let mut child = cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = cmd
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
     // If git quits early its own error says why; a broken pipe here would only hide that.
     let wrote = match input {
         Some(input) => child.stdin.take().context("git stdin")?.write_all(input),
         None => Ok(()),
     };
     let out = child.wait_with_output()?;
-    let msg = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let msg = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     if out.status.success() {
         wrote.with_context(|| format!("feeding git {}", args.join(" ")))?;
     }
@@ -659,20 +894,29 @@ impl Drop for TempIndex {
 /// 3. the merged result M is written out, and the plain diff W..M is applied to the working tree,
 ///    which matches W, so it applies cleanly (and atomically) without touching the real index.
 fn apply_to_checkout(repo: &Path, patch: &[u8]) -> Result<std::result::Result<(), String>> {
-    let index = PathBuf::from(git(repo, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?);
+    let index = PathBuf::from(git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )?);
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = TempIndex(index.with_file_name(format!("zag-merge-index-{}-{seq}", std::process::id())));
+    let tmp =
+        TempIndex(index.with_file_name(format!("zag-merge-index-{}-{seq}", std::process::id())));
     let _ = std::fs::remove_file(&tmp.0);
     if index.exists() {
         // Starting from the real index keeps its stat cache, so `add --all` only hashes changed files.
         std::fs::copy(&index, &tmp.0).context("copying the index for a trial merge")?;
     }
     let t = Some(tmp.0.as_path());
-    let step = |args: &[&str], input: Option<&[u8]>| -> Result<std::result::Result<String, String>> {
-        let (ok, out, msg) = git_run(repo, args, t, input)?;
-        Ok(if ok { Ok(String::from_utf8_lossy(&out).trim().to_string()) } else { Err(msg) })
-    };
+    let step =
+        |args: &[&str], input: Option<&[u8]>| -> Result<std::result::Result<String, String>> {
+            let (ok, out, msg) = git_run(repo, args, t, input)?;
+            Ok(if ok {
+                Ok(String::from_utf8_lossy(&out).trim().to_string())
+            } else {
+                Err(msg)
+            })
+        };
     if let Err(m) = step(&["add", "--all", "--", ":/"], None)? {
         bail!("snapshotting the working tree failed: {m}");
     }
@@ -680,7 +924,10 @@ fn apply_to_checkout(repo: &Path, patch: &[u8]) -> Result<std::result::Result<()
         Ok(t) => t,
         Err(m) => bail!("snapshotting the working tree failed: {m}"),
     };
-    if let Err(m) = step(&["apply", "--cached", "--3way", "--whitespace=nowarn"], Some(patch))? {
+    if let Err(m) = step(
+        &["apply", "--cached", "--3way", "--whitespace=nowarn"],
+        Some(patch),
+    )? {
         return Ok(Err(m));
     }
     let after = match step(&["write-tree"], None)? {
@@ -718,7 +965,10 @@ pub fn merge(store: &Store, name: &str) -> Result<()> {
         bail!("{name} has no changes to merge");
     }
     if let Err(msg) = apply_to_checkout(&repo, &patch)? {
-        bail!("merge of {name} into {} had conflicts or failed; nothing was applied:\n{msg}", repo.display());
+        bail!(
+            "merge of {name} into {} had conflicts or failed; nothing was applied:\n{msg}",
+            repo.display()
+        );
     }
     rec.merged = true;
     rec.merged_patch = Some(patch_hash(&patch));
@@ -735,7 +985,9 @@ pub fn rm(store: &Store, session: &str, name: &str, force: bool) -> Result<()> {
         if !patch.is_empty() {
             match rec.merged_patch {
                 None if !rec.merged => {
-                    bail!("{name} has unmerged changes; `zag merge {name}` first, or `zag rm --force {name}`")
+                    bail!(
+                        "{name} has unmerged changes; `zag merge {name}` first, or `zag rm --force {name}`"
+                    )
                 }
                 Some(h) if h != patch_hash(&patch) => bail!(
                     "{name} changed since it was merged; review `zag diff {name}` against your checkout, \
@@ -757,7 +1009,14 @@ pub fn rm(store: &Store, session: &str, name: &str, force: bool) -> Result<()> {
         // and refuses to delete it until the stale worktree entry is pruned.
         let _ = git(&repo, &["worktree", "prune"]);
     }
-    if let Err(e) = git(&repo, &["branch", "-D", rec.branch.as_deref().unwrap_or(&format!("zag/{name}"))]) {
+    if let Err(e) = git(
+        &repo,
+        &[
+            "branch",
+            "-D",
+            rec.branch.as_deref().unwrap_or(&format!("zag/{name}")),
+        ],
+    ) {
         eprintln!("zag: warning: {e:#}");
     }
     store.remove_pane(&key)?;
@@ -807,10 +1066,21 @@ mod tests {
         /// leaving the working tree and index exactly as they were.
         fn patch(&self, edit: impl Fn(&Repo)) -> Vec<u8> {
             let stash = self.git(&["stash", "create"]);
-            let base = if stash.is_empty() { self.git(&["rev-parse", "HEAD"]) } else { stash };
+            let base = if stash.is_empty() {
+                self.git(&["rev-parse", "HEAD"])
+            } else {
+                stash
+            };
             let wt = self.0.with_extension("wt");
             let _ = std::fs::remove_dir_all(&wt);
-            self.git(&["worktree", "add", "-q", "--detach", &wt.display().to_string(), &base]);
+            self.git(&[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt.display().to_string(),
+                &base,
+            ]);
             let w = Repo(wt);
             edit(&w);
             w.git(&["add", "-A", "--intent-to-add"]);
@@ -825,11 +1095,22 @@ mod tests {
                 .iter()
                 .map(|f| (f.to_string(), self.read(f)))
                 .collect();
-            (self.git(&["status", "--porcelain=v2", "--untracked-files=all"]), self.git(&["ls-files", "-s"]), files)
+            (
+                self.git(&["status", "--porcelain=v2", "--untracked-files=all"]),
+                self.git(&["ls-files", "-s"]),
+                files,
+            )
         }
     }
     fn lines(f: impl Fn(usize) -> Option<&'static str>) -> String {
-        (0..10).map(|i| format!("{}\n", f(i).map(String::from).unwrap_or(format!("line {i}")))).collect()
+        (0..10)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    f(i).map(String::from).unwrap_or(format!("line {i}"))
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -839,9 +1120,25 @@ mod tests {
         let index_before = r.git(&["ls-files", "-s"]);
         // Base includes the user's edit (as when a worker is started with `--base $(git stash create)`),
         // so here the checkout equals the base; the 3-way case is `three_way_when_checkout_moved_on`.
-        let p = r.patch(|w| w.write("a.txt", &lines(|i| match i { 1 => Some("user"), 8 => Some("worker"), _ => None })));
+        let p = r.patch(|w| {
+            w.write(
+                "a.txt",
+                &lines(|i| match i {
+                    1 => Some("user"),
+                    8 => Some("worker"),
+                    _ => None,
+                }),
+            )
+        });
         apply_to_checkout(&r.0, &p).unwrap().unwrap();
-        assert_eq!(r.read("a.txt").unwrap(), lines(|i| match i { 1 => Some("user"), 8 => Some("worker"), _ => None }));
+        assert_eq!(
+            r.read("a.txt").unwrap(),
+            lines(|i| match i {
+                1 => Some("user"),
+                8 => Some("worker"),
+                _ => None,
+            })
+        );
         assert_eq!(r.git(&["ls-files", "-s"]), index_before);
     }
 
@@ -852,7 +1149,14 @@ mod tests {
         // The user edits after the worker branched off.
         r.write("a.txt", &lines(|i| (i == 1).then_some("user")));
         apply_to_checkout(&r.0, &p).unwrap().unwrap();
-        assert_eq!(r.read("a.txt").unwrap(), lines(|i| match i { 1 => Some("user"), 8 => Some("worker"), _ => None }));
+        assert_eq!(
+            r.read("a.txt").unwrap(),
+            lines(|i| match i {
+                1 => Some("user"),
+                8 => Some("worker"),
+                _ => None,
+            })
+        );
         assert!(r.git(&["diff", "--cached"]).is_empty());
     }
 
@@ -881,15 +1185,32 @@ mod tests {
         r.write("b.txt", "unstaged bee\n");
         let index_before = r.git(&["ls-files", "-s"]);
         let p = r.patch(|w| {
-            w.write("a.txt", &lines(|i| match i { 1 => Some("staged"), 8 => Some("worker"), _ => None }));
+            w.write(
+                "a.txt",
+                &lines(|i| match i {
+                    1 => Some("staged"),
+                    8 => Some("worker"),
+                    _ => None,
+                }),
+            );
             w.write("b.txt", "unstaged bee\nworker bee\n");
         });
         apply_to_checkout(&r.0, &p).unwrap().unwrap();
         assert_eq!(r.git(&["ls-files", "-s"]), index_before);
-        assert_eq!(r.read("a.txt").unwrap(), lines(|i| match i { 1 => Some("staged"), 8 => Some("worker"), _ => None }));
+        assert_eq!(
+            r.read("a.txt").unwrap(),
+            lines(|i| match i {
+                1 => Some("staged"),
+                8 => Some("worker"),
+                _ => None,
+            })
+        );
         assert_eq!(r.read("b.txt").unwrap(), "unstaged bee\nworker bee\n");
         // The staged version is still what's staged.
-        assert_eq!(r.git(&["show", ":a.txt"]) + "\n", lines(|i| (i == 1).then_some("staged")));
+        assert_eq!(
+            r.git(&["show", ":a.txt"]) + "\n",
+            lines(|i| (i == 1).then_some("staged"))
+        );
     }
 
     #[test]
@@ -905,7 +1226,10 @@ mod tests {
         apply_to_checkout(&r.0, &p).unwrap().unwrap();
         assert_eq!(r.read("new.txt").unwrap(), "new\n");
         assert!(r.read("b.txt").is_none());
-        assert_eq!(std::fs::read(r.0.join("img.bin")).unwrap(), [9u8, 0, 8, 255, 0]);
+        assert_eq!(
+            std::fs::read(r.0.join("img.bin")).unwrap(),
+            [9u8, 0, 8, 255, 0]
+        );
         assert_eq!(r.read("c.txt").unwrap(), "untracked user file\n");
         assert_eq!(r.git(&["ls-files", "-s"]), index_before);
     }
@@ -932,30 +1256,59 @@ mod tests {
     const OLD: std::time::Duration = std::time::Duration::from_secs(1_000_000_000);
     /// Plain `cp -a`: tmpfs cannot reflink, and what is under test is everything around the copy.
     fn cp(src: &Path, dst: &Path) -> Result<()> {
-        if !Command::new("cp").arg("-a").arg("--").arg(src).arg(dst).status()?.success() {
+        if !Command::new("cp")
+            .arg("-a")
+            .arg("--")
+            .arg(src)
+            .arg(dst)
+            .status()?
+            .success()
+        {
             bail!("cp failed");
         }
         Ok(())
     }
     fn default_exclude() -> Vec<String> {
-        Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))]).unwrap().clone_exclude
+        Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))])
+            .unwrap()
+            .clone_exclude
     }
     /// A plain worktree of `r` at `base`, as `zag new` makes it (removed with `r`'s drop... or by hand).
     fn worktree(r: &Repo, base: &str) -> Repo {
         let wt = r.0.with_extension("cow");
         let _ = std::fs::remove_dir_all(&wt);
-        r.git(&["worktree", "add", "-q", "-b", "zag/t", &wt.display().to_string(), base]);
+        r.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "zag/t",
+            &wt.display().to_string(),
+            base,
+        ]);
         Repo(wt)
     }
     /// Everything about the checkout `seed_caches` must not change: status, index (bytes), and the
     /// contents and mtimes of the given files.
     type FileState = (Option<Vec<u8>>, Option<std::time::SystemTime>);
     fn snapshot(r: &Repo, files: &[&str]) -> (String, Vec<u8>, Vec<FileState>) {
-        let st = r.git(&["status", "--porcelain=v2", "--untracked-files=all", "--ignored"]);
+        let st = r.git(&[
+            "status",
+            "--porcelain=v2",
+            "--untracked-files=all",
+            "--ignored",
+        ]);
         let index = std::fs::read(r.0.join(".git/index")).unwrap();
         let files = files
             .iter()
-            .map(|f| (std::fs::read(r.0.join(f)).ok(), std::fs::symlink_metadata(r.0.join(f)).ok().map(|m| m.modified().unwrap())))
+            .map(|f| {
+                (
+                    std::fs::read(r.0.join(f)).ok(),
+                    std::fs::symlink_metadata(r.0.join(f))
+                        .ok()
+                        .map(|m| m.modified().unwrap()),
+                )
+            })
             .collect();
         (st, index, files)
     }
@@ -988,13 +1341,27 @@ mod tests {
         // Unchanged in the checkout: its mtime. Changed: the base's content, with a fresh mtime.
         assert_eq!(mtime(&w.0.join("b.txt")), old);
         assert_eq!(w.read("a.txt").unwrap(), lines(|_| None));
-        assert!(mtime(&w.0.join("a.txt")) > std::time::SystemTime::now() - std::time::Duration::from_secs(3600));
+        assert!(
+            mtime(&w.0.join("a.txt"))
+                > std::time::SystemTime::now() - std::time::Duration::from_secs(3600)
+        );
         assert!(w.read(".env").is_none());
         assert!(w.read("c.txt").is_none());
-        assert!(!w.0.join(format!(".zag-cow-probe-{}", std::process::id())).exists());
+        assert!(
+            !w.0.join(format!(".zag-cow-probe-{}", std::process::id()))
+                .exists()
+        );
         let gd = PathBuf::from(w.git(&["rev-parse", "--path-format=absolute", "--git-dir"]));
-        assert!(std::fs::read_dir(gd).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("zag-seed-index")));
-        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert!(std::fs::read_dir(gd).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("zag-seed-index")
+        }));
+        assert_eq!(
+            w.git(&["status", "--porcelain", "--untracked-files=all"]),
+            ""
+        );
         assert_eq!(snapshot(&r, &files), before);
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
     }
@@ -1023,7 +1390,10 @@ mod tests {
         assert!(!w.0.join("foo/ign").exists());
         assert!(!w.0.join("foo/foo/foo").exists());
         assert_eq!(w.read("target/x").unwrap(), "cache\n");
-        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(
+            w.git(&["status", "--porcelain", "--untracked-files=all"]),
+            ""
+        );
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
     }
 
@@ -1040,10 +1410,16 @@ mod tests {
             r.write(&format!("{d}/x"), "x\n");
         }
         let w = worktree(&r, &base);
-        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(
+            seed_caches(&r.0, &w.0, &base, &[], cp),
+            " (build caches: 1 entry CoW-cloned)"
+        );
         assert!(w.0.join("target/x").exists());
         assert!(!w.0.join("scratch").exists());
-        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(
+            w.git(&["status", "--porcelain", "--untracked-files=all"]),
+            ""
+        );
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
     }
 
@@ -1063,9 +1439,16 @@ mod tests {
         r.write("target/x", "cache\n");
         // A newer mtime in the checkout's link: carried over, it would land on `outside`.
         let w = worktree(&r, &base);
-        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(
+            seed_caches(&r.0, &w.0, &base, &[], cp),
+            " (build caches: 1 entry CoW-cloned)"
+        );
         assert_eq!(mtime(&outside), old);
-        assert!(std::fs::symlink_metadata(w.0.join("ext")).unwrap().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(w.0.join("ext"))
+                .unwrap()
+                .is_symlink()
+        );
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
         let _ = std::fs::remove_file(&outside);
     }
@@ -1090,7 +1473,10 @@ mod tests {
         assert_eq!(seed_caches(&r.0, &w.0, &base, &[], fail), "");
         assert!(!w.0.join("target").exists());
         assert_eq!(mtime(&w.0.join("b.txt")), wt_mtime);
-        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(
+            w.git(&["status", "--porcelain", "--untracked-files=all"]),
+            ""
+        );
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
     }
 
@@ -1115,7 +1501,10 @@ mod tests {
             }
             cp(src, dst)
         };
-        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], copy), " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(
+            seed_caches(&r.0, &w.0, &base, &[], copy),
+            " (build caches: 1 entry CoW-cloned)"
+        );
         assert!(w.0.join("target/x").exists());
         assert!(!w.0.join("deps").exists());
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
@@ -1140,7 +1529,14 @@ mod tests {
         std::fs::create_dir(r.0.join("target")).unwrap();
         r.write("target/x", "cache\n");
         let w = worktree(&r, &base);
-        w.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/sp/", "!/t.log"]);
+        w.git(&[
+            "sparse-checkout",
+            "set",
+            "--no-cone",
+            "/*",
+            "!/sp/",
+            "!/t.log",
+        ]);
         assert!(!w.0.join("sp").exists() && !w.0.join("t.log").exists());
         // git's check-ignore already declines these; slot_free does not count on that.
         let out = git_bytes(&w.0, &["ls-files", "-z"]).unwrap();
@@ -1150,11 +1546,17 @@ mod tests {
             assert!(!slot_free(&w.0, rel.as_bytes(), &tracked, &dirs), "{rel}");
         }
         assert!(slot_free(&w.0, b"spx", &tracked, &dirs));
-        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(
+            seed_caches(&r.0, &w.0, &base, &[], cp),
+            " (build caches: 1 entry CoW-cloned)"
+        );
         assert!(!w.0.join("sp").exists());
         assert!(!w.0.join("t.log").exists());
         assert!(w.0.join("target/x").exists());
-        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(
+            w.git(&["status", "--porcelain", "--untracked-files=all"]),
+            ""
+        );
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
     }
 
@@ -1169,9 +1571,15 @@ mod tests {
         std::fs::create_dir(r.0.join("target")).unwrap();
         r.write("target/x", "cache\n");
         let w = worktree(&r, &base);
-        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 2 entries CoW-cloned)");
+        assert_eq!(
+            seed_caches(&r.0, &w.0, &base, &[], cp),
+            " (build caches: 2 entries CoW-cloned)"
+        );
         assert_eq!(w.read(":!a.log").unwrap(), "x\n");
-        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(
+            w.git(&["status", "--porcelain", "--untracked-files=all"]),
+            ""
+        );
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
     }
 
@@ -1188,10 +1596,16 @@ mod tests {
         r.write("dir/keep", "keep\n");
         r.write("dir/x", "x\n");
         let w = worktree(&r, &base);
-        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(
+            seed_caches(&r.0, &w.0, &base, &[], cp),
+            " (build caches: 1 entry CoW-cloned)"
+        );
         assert!(w.0.join("dir/x").exists());
         assert!(!w.0.join("dir/keep").exists());
-        assert_eq!(w.git(&["status", "--porcelain", "--untracked-files=all"]), "");
+        assert_eq!(
+            w.git(&["status", "--porcelain", "--untracked-files=all"]),
+            ""
+        );
         assert_eq!(r.read("dir/keep").unwrap(), "keep\n");
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
     }
@@ -1213,12 +1627,18 @@ mod tests {
         let t = std::time::UNIX_EPOCH + OLD;
         set_mtime(&r.0.join("b.txt"), t);
         r.git(&["update-index", "--refresh"]);
-        assert!(r.git(&["ls-files", "--debug", "b.txt"]).contains("mtime: 1000000000:"));
+        assert!(
+            r.git(&["ls-files", "--debug", "b.txt"])
+                .contains("mtime: 1000000000:")
+        );
         r.write("b.txt", "BEE\n");
         set_mtime(&r.0.join("b.txt"), t);
         set_mtime(&r.0.join(".git/index"), t);
         let w = worktree(&r, &base);
-        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(
+            seed_caches(&r.0, &w.0, &base, &[], cp),
+            " (build caches: 1 entry CoW-cloned)"
+        );
         assert_eq!(w.read("b.txt").unwrap(), "bee\n");
         assert_ne!(mtime(&w.0.join("b.txt")), t);
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
@@ -1239,7 +1659,10 @@ mod tests {
         std::fs::remove_file(r.0.join(".git/index")).unwrap();
         carry_mtimes(&r.0, &w.0, &base).unwrap();
         assert_eq!(mtime(&w.0.join("b.txt")), wt_mtime);
-        assert_eq!(seed_caches(&r.0, &w.0, &base, &[], cp), " (build caches: 1 entry CoW-cloned)");
+        assert_eq!(
+            seed_caches(&r.0, &w.0, &base, &[], cp),
+            " (build caches: 1 entry CoW-cloned)"
+        );
         assert!(!r.0.join(".git/index").exists());
         r.git(&["worktree", "remove", "--force", &w.0.display().to_string()]);
     }
@@ -1250,11 +1673,18 @@ mod tests {
         // A directory where a stale record says a worktree was: never git's to remove.
         let other = r.0.with_extension("other");
         std::fs::create_dir_all(other.join("d")).unwrap();
-        std::fs::write(other.join("d/f"), "mine
-").unwrap();
+        std::fs::write(
+            other.join("d/f"),
+            "mine
+",
+        )
+        .unwrap();
         let e = remove_worktree(&r.0, &other).unwrap_err().to_string();
         assert!(e.contains("not a linked worktree"), "{e}");
-        assert_eq!(std::fs::read_to_string(other.join("d/f")).unwrap(), "mine\n");
+        assert_eq!(
+            std::fs::read_to_string(other.join("d/f")).unwrap(),
+            "mine\n"
+        );
         // Nor is the main checkout, nor a path that is not there.
         assert!(remove_worktree(&r.0, &r.0).is_err());
         assert!(r.read("b.txt").is_some());
@@ -1276,7 +1706,14 @@ mod tests {
             std::fs::set_permissions(w.0.join(d), std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         // Through another spelling of the same path.
-        remove_worktree(&r.0, &w.0.parent().unwrap().join(".").join(w.0.file_name().unwrap())).unwrap();
+        remove_worktree(
+            &r.0,
+            &w.0.parent()
+                .unwrap()
+                .join(".")
+                .join(w.0.file_name().unwrap()),
+        )
+        .unwrap();
         assert!(!w.0.exists());
         assert!(!r.git(&["worktree", "list", "--porcelain"]).contains(".cow"));
         // make_writable alone, on a plain tree.
@@ -1287,7 +1724,14 @@ mod tests {
             std::fs::set_permissions(t.join(d), std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         make_writable(&t);
-        assert_eq!(std::fs::metadata(t.join("a/b")).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            std::fs::metadata(t.join("a/b"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
         std::fs::remove_dir_all(&t).unwrap();
         r.git(&["branch", "-D", "zag/t"]);
     }
@@ -1302,7 +1746,13 @@ mod tests {
             args: vec!["--extra".into(), "val".into()],
             ..Default::default()
         };
-        let argv = agy_worker_args(&p, "/repo.wt/w1", "/repo/.git", "/state/prompts/terminal_2", Some("fix bug"));
+        let argv = agy_worker_args(
+            &p,
+            "/repo.wt/w1",
+            "/repo/.git",
+            "/state/prompts/terminal_2",
+            Some("fix bug"),
+        );
         assert_eq!(argv[0], "--settings");
         let settings: serde_json::Value = serde_json::from_str(&argv[1]).unwrap();
         assert_eq!(
@@ -1312,19 +1762,40 @@ mod tests {
         assert_eq!(
             &argv[2..],
             &[
-                "--add-dir", "/state/prompts/terminal_2",
-                "--add-dir", "/repo/.git",
-                "--mode", "auto",
-                "--model", "gemini-4-neon",
-                "--effort", "high",
-                "--extra", "val",
-                "-i", "fix bug",
+                "--add-dir",
+                "/state/prompts/terminal_2",
+                "--add-dir",
+                "/repo/.git",
+                "--mode",
+                "auto",
+                "--model",
+                "gemini-4-neon",
+                "--effort",
+                "high",
+                "--extra",
+                "val",
+                "-i",
+                "fix bug",
             ]
         );
 
-        let minimal = Profile { name: "agy".into(), agent: "agy".into(), ..Default::default() };
+        let minimal = Profile {
+            name: "agy".into(),
+            agent: "agy".into(),
+            ..Default::default()
+        };
         let argv = agy_worker_args(&minimal, "/wt", "/repo/.git", "/prompts/t", None);
-        assert_eq!(&argv[2..], &["--add-dir", "/prompts/t", "--add-dir", "/repo/.git", "--mode", "auto"]);
+        assert_eq!(
+            &argv[2..],
+            &[
+                "--add-dir",
+                "/prompts/t",
+                "--add-dir",
+                "/repo/.git",
+                "--mode",
+                "auto"
+            ]
+        );
     }
 
     #[test]
@@ -1337,7 +1808,12 @@ mod tests {
             args: vec!["--verbose".into()],
             ..Default::default()
         };
-        let argv = agy_boss_args(&p, "/repo", "/state/prompts/terminal_1", "/home/u/.cargo/bin/zag");
+        let argv = agy_boss_args(
+            &p,
+            "/repo",
+            "/state/prompts/terminal_1",
+            "/home/u/.cargo/bin/zag",
+        );
         assert_eq!(argv[0], "--settings");
         let settings: serde_json::Value = serde_json::from_str(&argv[1]).unwrap();
         assert_eq!(
@@ -1350,19 +1826,29 @@ mod tests {
         assert_eq!(
             &argv[2..],
             &[
-                "--add-dir", "/state/prompts/terminal_1",
-                "--model", "gemini-4-neon",
-                "--effort", "high",
+                "--add-dir",
+                "/state/prompts/terminal_1",
+                "--model",
+                "gemini-4-neon",
+                "--effort",
+                "high",
                 "--verbose",
             ]
         );
         assert!(!argv.iter().any(|a| a == "-i" || a == "--mode"));
 
         // Fallback when zag_bin is literally "zag": no duplicate allow rule.
-        let minimal = Profile { name: "agy".into(), agent: "agy".into(), ..Default::default() };
+        let minimal = Profile {
+            name: "agy".into(),
+            agent: "agy".into(),
+            ..Default::default()
+        };
         let argv = agy_boss_args(&minimal, "/repo", "/prompts/t", "zag");
         let settings: serde_json::Value = serde_json::from_str(&argv[1]).unwrap();
-        assert_eq!(settings["permissions"]["allow"], serde_json::json!(["command(zag)"]));
+        assert_eq!(
+            settings["permissions"]["allow"],
+            serde_json::json!(["command(zag)"])
+        );
         assert_eq!(&argv[2..], &["--add-dir", "/prompts/t"]);
     }
 
@@ -1371,9 +1857,19 @@ mod tests {
         let r = Repo::new("gcommon");
         let wt = r.0.with_extension("wt");
         let _ = std::fs::remove_dir_all(&wt);
-        r.git(&["worktree", "add", "-q", "--detach", &wt.display().to_string(), "HEAD"]);
+        r.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            &wt.display().to_string(),
+            "HEAD",
+        ]);
         let common = git_common_dir(&wt).unwrap();
-        assert_eq!(PathBuf::from(&common), r.0.join(".git").canonicalize().unwrap());
+        assert_eq!(
+            PathBuf::from(&common),
+            r.0.join(".git").canonicalize().unwrap()
+        );
         r.git(&["worktree", "remove", "--force", &wt.display().to_string()]);
     }
 }
@@ -1404,19 +1900,38 @@ mod review_tests {
     fn patch(dir: &Path, edit: impl Fn(&Path)) -> Vec<u8> {
         let wt = dir.with_extension("wt");
         let _ = std::fs::remove_dir_all(&wt);
-        sh(dir, &["worktree", "add", "-q", "--detach", &wt.display().to_string(), "HEAD"]);
+        sh(
+            dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &wt.display().to_string(),
+                "HEAD",
+            ],
+        );
         edit(&wt);
         let base = sh(dir, &["rev-parse", "HEAD"]);
         let p = worker_patch(&wt, &base).unwrap();
-        sh(dir, &["worktree", "remove", "--force", &wt.display().to_string()]);
+        sh(
+            dir,
+            &["worktree", "remove", "--force", &wt.display().to_string()],
+        );
         p
     }
     fn leftovers(dir: &Path) -> Vec<String> {
-        let gd = PathBuf::from(sh(dir, &["rev-parse", "--path-format=absolute", "--git-dir"]));
-        std::fs::read_dir(gd).unwrap().filter_map(|e| {
-            let n = e.unwrap().file_name().to_string_lossy().to_string();
-            n.starts_with("zag-merge-index").then_some(n)
-        }).collect()
+        let gd = PathBuf::from(sh(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+        ));
+        std::fs::read_dir(gd)
+            .unwrap()
+            .filter_map(|e| {
+                let n = e.unwrap().file_name().to_string_lossy().to_string();
+                n.starts_with("zag-merge-index").then_some(n)
+            })
+            .collect()
     }
 
     #[test]
@@ -1426,15 +1941,33 @@ mod review_tests {
             std::fs::rename(w.join("sub/deep/x.txt"), w.join("sub/moved.txt")).unwrap();
             std::fs::write(w.join("sub/deep/new.txt"), "n\n").unwrap();
         });
-        assert!(String::from_utf8_lossy(&p).contains("rename from"), "{}", String::from_utf8_lossy(&p));
+        assert!(
+            String::from_utf8_lossy(&p).contains("rename from"),
+            "{}",
+            String::from_utf8_lossy(&p)
+        );
         // User edits the renamed file meanwhile, unstaged.
-        let body: String = (0..10).map(|i| if i == 2 { "user\n".into() } else { format!("line {i}\n") }).collect();
+        let body: String = (0..10)
+            .map(|i| {
+                if i == 2 {
+                    "user\n".into()
+                } else {
+                    format!("line {i}\n")
+                }
+            })
+            .collect();
         std::fs::write(dir.join("sub/deep/x.txt"), &body).unwrap();
         let idx = sh(&dir, &["ls-files", "-s"]);
         apply_to_checkout(&dir, &p).unwrap().unwrap();
         assert!(!dir.join("sub/deep/x.txt").exists());
-        assert_eq!(std::fs::read_to_string(dir.join("sub/moved.txt")).unwrap(), body);
-        assert_eq!(std::fs::read_to_string(dir.join("sub/deep/new.txt")).unwrap(), "n\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sub/moved.txt")).unwrap(),
+            body
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sub/deep/new.txt")).unwrap(),
+            "n\n"
+        );
         assert_eq!(sh(&dir, &["ls-files", "-s"]), idx);
         assert!(leftovers(&dir).is_empty());
         // Conflict path cleans up too.
@@ -1445,12 +1978,17 @@ mod review_tests {
     fn diff_noprefix_config() {
         let dir = repo("nopfx");
         sh(&dir, &["config", "diff.noprefix", "true"]);
-        let p = patch(&dir, |w| std::fs::write(w.join("sub/deep/added.txt"), "a\n").unwrap());
+        let p = patch(&dir, |w| {
+            std::fs::write(w.join("sub/deep/added.txt"), "a\n").unwrap()
+        });
         let r = apply_to_checkout(&dir, &p).unwrap();
         let ok = dir.join("sub/deep/added.txt").exists();
         let wrong = dir.join("deep/added.txt").exists();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(r.is_ok() && ok && !wrong, "result {r:?}, right place {ok}, wrong place {wrong}");
+        assert!(
+            r.is_ok() && ok && !wrong,
+            "result {r:?}, right place {ok}, wrong place {wrong}"
+        );
     }
 
     #[test]
@@ -1458,26 +1996,49 @@ mod review_tests {
         let dir = repo("lwt");
         let main = dir.with_extension("main");
         let _ = std::fs::remove_dir_all(&main);
-        sh(&dir, &["worktree", "add", "-q", "-b", "m", &main.display().to_string()]);
+        sh(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "m",
+                &main.display().to_string(),
+            ],
+        );
         std::fs::write(main.join("sub/y.txt"), "why\nuser\n").unwrap();
         sh(&main, &["add", "sub/y.txt"]);
         let idx = sh(&main, &["ls-files", "-s"]);
-        let p = patch(&main, |w| std::fs::write(w.join("sub/deep/x.txt"), "worker\n").unwrap());
+        let p = patch(&main, |w| {
+            std::fs::write(w.join("sub/deep/x.txt"), "worker\n").unwrap()
+        });
         apply_to_checkout(&main, &p).unwrap().unwrap();
-        assert_eq!(std::fs::read_to_string(main.join("sub/deep/x.txt")).unwrap(), "worker\n");
+        assert_eq!(
+            std::fs::read_to_string(main.join("sub/deep/x.txt")).unwrap(),
+            "worker\n"
+        );
         assert_eq!(sh(&main, &["ls-files", "-s"]), idx);
         assert!(leftovers(&main).is_empty());
-        sh(&dir, &["worktree", "remove", "--force", &main.display().to_string()]);
+        sh(
+            &dir,
+            &["worktree", "remove", "--force", &main.display().to_string()],
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn already_applied_is_ok_and_conflict_cleans_up() {
         let dir = repo("again");
-        let p = patch(&dir, |w| std::fs::write(w.join("sub/y.txt"), "worker\n").unwrap());
+        let p = patch(&dir, |w| {
+            std::fs::write(w.join("sub/y.txt"), "worker\n").unwrap()
+        });
         apply_to_checkout(&dir, &p).unwrap().unwrap();
         apply_to_checkout(&dir, &p).unwrap().unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("sub/y.txt")).unwrap(), "worker\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sub/y.txt")).unwrap(),
+            "worker\n"
+        );
         std::fs::write(dir.join("sub/y.txt"), "user\n").unwrap();
         assert!(apply_to_checkout(&dir, &p).unwrap().is_err());
         assert!(leftovers(&dir).is_empty());

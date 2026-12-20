@@ -9,8 +9,10 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// Built by `build.sh` before the CLI; shipped inside the zag binary.
-const WASM: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin/target/wasm32-wasip1/release/zag-plugin.wasm"));
+const WASM: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/plugin/target/wasm32-wasip1/release/zag-plugin.wasm"
+));
 
 /// Where the plugin lives on disk (rewritten when this binary carries a different build).
 fn path() -> Result<PathBuf> {
@@ -36,7 +38,17 @@ fn url() -> Result<String> {
 /// One request to the plugin. `zellij pipe` blocks until the plugin answers; never wait forever.
 pub fn call(session: &str, name: &str, payload: &str) -> Result<String> {
     let mut child = Command::new("zellij")
-        .args(["--session", session, "pipe", "--plugin", &url()?, "--name", name, "--", payload])
+        .args([
+            "--session",
+            session,
+            "pipe",
+            "--plugin",
+            &url()?,
+            "--name",
+            name,
+            "--",
+            payload,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -55,7 +67,9 @@ pub fn call(session: &str, name: &str, payload: &str) -> Result<String> {
         }
         if start.elapsed() > Duration::from_secs(8) {
             let _ = child.kill();
-            bail!("zag plugin did not answer (still waiting for permission? run `zag` in a zellij tab to grant it)");
+            bail!(
+                "zag plugin did not answer (still waiting for permission? run `zag` in a zellij tab to grant it)"
+            );
         }
         std::thread::sleep(Duration::from_millis(30));
     }
@@ -86,10 +100,20 @@ pub fn ensure(session: &str) -> Result<()> {
     // prompt the user cannot see. Show the prompt in a floating slot of that same instance, then
     // close the slot again; the instance keeps running in its background slot.
     let out = Command::new("zellij")
-        .args(["--session", session, "action", "launch-plugin", "--floating", &url()?])
+        .args([
+            "--session",
+            session,
+            "action",
+            "launch-plugin",
+            "--floating",
+            &url()?,
+        ])
         .output()?;
     if !out.status.success() {
-        bail!("loading zag plugin: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "loading zag plugin: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     let floating = String::from_utf8_lossy(&out.stdout).trim().to_string();
     eprintln!("zag: 第一次使用，请在浮动窗口里给 zag 插件授权（按 y）。");
@@ -97,7 +121,14 @@ pub fn ensure(session: &str) -> Result<()> {
     while start.elapsed() < Duration::from_secs(120) {
         if call(session, "ping", "{}").is_ok_and(|s| s.starts_with("granted=true")) {
             let _ = Command::new("zellij")
-                .args(["--session", session, "action", "close-pane", "--pane-id", &floating])
+                .args([
+                    "--session",
+                    session,
+                    "action",
+                    "close-pane",
+                    "--pane-id",
+                    &floating,
+                ])
                 .output();
             return Ok(());
         }
@@ -129,6 +160,10 @@ pub fn sync(session: &str, store: &Store) -> Result<()> {
             }))
         })
         .collect();
-    call(session, "sync", &serde_json::Value::Array(agents).to_string())?;
+    call(
+        session,
+        "sync",
+        &serde_json::Value::Array(agents).to_string(),
+    )?;
     Ok(())
 }

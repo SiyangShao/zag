@@ -31,7 +31,10 @@ fn code_review(agent: &str) -> String {
 fn profiles(zag: &str, cfg: Result<&Config, String>) -> String {
     let (worker, table) = match cfg {
         Ok(c) => (format!("`{}`", c.worker), c.worker_table()),
-        Err(e) => ("（读取配置失败）".into(), format!("读取 zag 配置失败：{e}\n修好之后 `{zag} profiles` 能显示 profile 列表。\n")),
+        Err(e) => (
+            "（读取配置失败）".into(),
+            format!("读取 zag 配置失败：{e}\n修好之后 `{zag} profiles` 能显示 profile 列表。\n"),
+        ),
     };
     format!(
         r#"
@@ -82,7 +85,10 @@ worker 以自动权限模式运行，大多数操作不用确认；其余的会�
 /// `cfg` is what the boss may hand out; an error is shown to it instead of the table.
 pub fn boss(zag: &str, agent: &str, cfg: Result<&Config, String>) -> String {
     // Without a readable config, nobody said the boss may decide.
-    let approvals = approvals(zag, cfg.as_ref().map(|c| c.approvals.as_str()).unwrap_or("user"));
+    let approvals = approvals(
+        zag,
+        cfg.as_ref().map(|c| c.approvals.as_str()).unwrap_or("user"),
+    );
     let profiles = profiles(zag, cfg);
     let code_review = code_review(agent);
     let agy_sandbox = if agent == "agy" {
@@ -166,33 +172,60 @@ mod tests {
 
     #[test]
     fn signatures_and_profile_table() {
-        let cfg = Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))]).unwrap();
+        let cfg = Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))])
+            .unwrap();
         let b = boss("zag", "agy", Ok(&cfg));
-        assert!(b.contains("// gemini: <你的回复>") && !b.contains("{sign}"), "{b}");
-        assert!(b.contains("| `helium`（默认） | agy | gemini-4-helium | medium |"), "{b}");
+        assert!(
+            b.contains("// gemini: <你的回复>") && !b.contains("{sign}"),
+            "{b}"
+        );
+        assert!(
+            b.contains("| `helium`（默认） | agy | gemini-4-helium | medium |"),
+            "{b}"
+        );
         assert!(b.contains("| `neon` | agy | gemini-4-neon | high |"), "{b}");
         assert!(b.contains("BypassSandbox: true"), "{b}");
         assert!(b.contains("GEMINI.md") && !b.contains("淡忘"), "{b}");
         let b = boss("zag", "claude", Err("bad toml".into()));
-        assert!(b.contains("读取 zag 配置失败：bad toml") && b.contains("// claude: <你的回复>"), "{b}");
+        assert!(
+            b.contains("读取 zag 配置失败：bad toml") && b.contains("// claude: <你的回复>"),
+            "{b}"
+        );
         assert!(!b.contains("BypassSandbox"), "{b}");
         assert!(worker("w", "boss", "/wt", "zag/w", "agy").contains("// gemini: <你的回复>"));
         // Config error: the user answers prompts.
-        assert!(b.contains("## 确认框") && b.contains(r#"`approvals = "user"`"#), "{b}");
+        assert!(
+            b.contains("## 确认框") && b.contains(r#"`approvals = "user"`"#),
+            "{b}"
+        );
         assert!(worker("w", "boss", "/wt", "zag/w", "claude").contains("// claude: <你的回复>"));
     }
 
     #[test]
     fn approvals_policy() {
-        let mut cfg = Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))]).unwrap();
+        let mut cfg =
+            Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))])
+                .unwrap();
         let b = boss("/bin/zag", "claude", Ok(&cfg));
-        assert!(b.contains(r#"`approvals = "boss"`：确认框由你判断"#) && b.contains("`/bin/zag approve <名字>"), "{b}");
+        assert!(
+            b.contains(r#"`approvals = "boss"`：确认框由你判断"#)
+                && b.contains("`/bin/zag approve <名字>"),
+            "{b}"
+        );
         assert!(!b.contains("只有用户能"), "{b}");
         // After the profiles, before the CR convention.
-        let (p, a, c) = (b.find("## 可用的 worker profile").unwrap(), b.find("## 确认框").unwrap(), b.find("## 代码里的 CR").unwrap());
+        let (p, a, c) = (
+            b.find("## 可用的 worker profile").unwrap(),
+            b.find("## 确认框").unwrap(),
+            b.find("## 代码里的 CR").unwrap(),
+        );
         assert!(p < a && a < c);
         cfg.approvals = "user".into();
         let b = boss("zag", "claude", Ok(&cfg));
-        assert!(b.contains(r#"`approvals = "user"`：确认框由用户处理"#) && !b.contains("确认框由你判断"), "{b}");
+        assert!(
+            b.contains(r#"`approvals = "user"`：确认框由用户处理"#)
+                && !b.contains("确认框由你判断"),
+            "{b}"
+        );
     }
 }

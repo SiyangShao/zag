@@ -26,9 +26,17 @@ pub fn clean(screen: &str) -> String {
             continue;
         }
         let t = line.trim_start();
-        let rule = t.chars().next().filter(|c| matches!(c, '─' | '╌' | '━')).filter(|&c| t.chars().count() > 8 && t.chars().all(|x| x == c));
+        let rule = t
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '─' | '╌' | '━'))
+            .filter(|&c| t.chars().count() > 8 && t.chars().all(|x| x == c));
         out.push(match rule {
-            Some(c) => format!("{}{}", &line[..line.len() - t.len()], c.to_string().repeat(8)),
+            Some(c) => format!(
+                "{}{}",
+                &line[..line.len() - t.len()],
+                c.to_string().repeat(8)
+            ),
             None => line.to_string(),
         });
     }
@@ -56,7 +64,11 @@ impl Prompt {
 /// `❯ 1. Yes` / `> 1. Yes, run command` -> (1, "Yes, run command").
 fn option(line: &str) -> Option<(u32, &str)> {
     let s = line.trim();
-    let s = s.strip_prefix('❯').or_else(|| s.strip_prefix('>')).unwrap_or(s).trim_start();
+    let s = s
+        .strip_prefix('❯')
+        .or_else(|| s.strip_prefix('>'))
+        .unwrap_or(s)
+        .trim_start();
     let (n, text) = s.split_once(". ")?;
     Some((n.parse().ok()?, text.trim()))
 }
@@ -79,20 +91,37 @@ pub fn find_prompt(screen: &str, agent: &str) -> Result<Prompt, String> {
         _ => false,
     };
     if !matches!(agent, "claude" | "agy") {
-        return Err(format!("zag does not know the confirmation prompts of {agent:?}"));
+        return Err(format!(
+            "zag does not know the confirmation prompts of {agent:?}"
+        ));
     }
     let Some(o1) = lines.iter().rposition(yes) else {
-        return Err(format!("no {agent} confirmation prompt on the screen (no option \"1. Yes\")"));
+        return Err(format!(
+            "no {agent} confirmation prompt on the screen (no option \"1. Yes\")"
+        ));
     };
-    let tail: Vec<&str> = lines[o1 + 1..].iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    let tail: Vec<&str> = lines[o1 + 1..]
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
     if tail.len() > MAX_TAIL || !tail.iter().any(|l| l.contains("esc to cancel")) {
-        return Err(format!("no live {agent} confirmation prompt at the bottom of the screen"));
+        return Err(format!(
+            "no live {agent} confirmation prompt at the bottom of the screen"
+        ));
     }
     if !tail.iter().any(|l| option(l).is_some_and(|(n, _)| n == 2)) {
-        return Err(format!("the {agent} prompt on the screen has no option 2; not a confirmation prompt zag knows"));
+        return Err(format!(
+            "the {agent} prompt on the screen has no option 2; not a confirmation prompt zag knows"
+        ));
     }
-    let Some(q) = o1.checked_sub(1).filter(|&q| lines[q].trim().ends_with('?')) else {
-        return Err(format!("the {agent} prompt on the screen has no question above its options"));
+    let Some(q) = o1
+        .checked_sub(1)
+        .filter(|&q| lines[q].trim().ends_with('?'))
+    else {
+        return Err(format!(
+            "the {agent} prompt on the screen has no question above its options"
+        ));
     };
     let question = lines[q].trim();
     let option1 = option(lines[o1]).unwrap().1;
@@ -104,25 +133,41 @@ pub fn find_prompt(screen: &str, agent: &str) -> Result<Prompt, String> {
             }
             lines[..q].iter().rposition(|l| is_rule(l))
         }
-        _ if question == "Run this command?" && option1 == "Yes, run command" => {
-            lines[..q].iter().rposition(|l| l.trim() == "Requesting permission for:")
-        }
+        _ if question == "Run this command?" && option1 == "Yes, run command" => lines[..q]
+            .iter()
+            .rposition(|l| l.trim() == "Requesting permission for:"),
         _ => {
             // Another agy prompt: take it only if option 1 is plainly a one-time yes.
             let lower = option1.to_lowercase();
-            if ["always", "persist", "settings", "session", "conversation", "all ", "don't ask", "do not ask"]
-                .iter()
-                .any(|w| lower.contains(w))
+            if [
+                "always",
+                "persist",
+                "settings",
+                "session",
+                "conversation",
+                "all ",
+                "don't ask",
+                "do not ask",
+            ]
+            .iter()
+            .any(|w| lower.contains(w))
             {
-                return Err(format!("option 1 of the agy prompt ({option1:?}) is not a plain one-time yes"));
+                return Err(format!(
+                    "option 1 of the agy prompt ({option1:?}) is not a plain one-time yes"
+                ));
             }
             lines[..q].iter().rposition(|l| is_rule(l))
         }
     };
     let Some(start) = start else {
-        return Err(format!("cannot find where the {agent} prompt starts on the screen"));
+        return Err(format!(
+            "cannot find where the {agent} prompt starts on the screen"
+        ));
     };
-    Ok(Prompt { body: clean(&lines[start + 1..q].join("\n")), question: question.to_string() })
+    Ok(Prompt {
+        body: clean(&lines[start + 1..q].join("\n")),
+        question: question.to_string(),
+    })
 }
 
 /// Text compared for the fragment check: line wraps, box gutters and all whitespace dropped.
@@ -141,10 +186,15 @@ pub fn check(screen: &str, agent: &str, fragment: &str) -> Result<Prompt, String
     let p = find_prompt(screen, agent)?;
     let want = squash(fragment);
     if want.chars().count() < 3 {
-        return Err(format!("fragment {fragment:?} is too short to tell one prompt from another"));
+        return Err(format!(
+            "fragment {fragment:?} is too short to tell one prompt from another"
+        ));
     }
     if !squash(&p.body).contains(&want) {
-        return Err(format!("the prompt on the screen does not contain {fragment:?}; it now asks:\n{}", p.show()));
+        return Err(format!(
+            "the prompt on the screen does not contain {fragment:?}; it now asks:\n{}",
+            p.show()
+        ));
     }
     Ok(p)
 }
@@ -174,14 +224,24 @@ fn status(session: &str, name: &str) -> Result<(String, String)> {
         Err(e) => return Err(e),
     };
     if out.is_empty() {
-        bail!("the zag plugin gave no answer (not granted its permissions? run `zag` in a zellij tab)");
+        bail!(
+            "the zag plugin gave no answer (not granted its permissions? run `zag` in a zellij tab)"
+        );
     }
-    let (pane, state) = out.split_once(' ').with_context(|| format!("unexpected status answer {out:?}"))?;
+    let (pane, state) = out
+        .split_once(' ')
+        .with_context(|| format!("unexpected status answer {out:?}"))?;
     Ok((pane.to_string(), state.trim().to_string()))
 }
 
 /// Checks (a) and (b) for approve / deny; returns the pane and the screen's prompt.
-fn blocked_prompt(store: &Store, session: &str, me: &str, name: &str, fragment: Option<&str>) -> Result<(String, String, Prompt)> {
+fn blocked_prompt(
+    store: &Store,
+    session: &str,
+    me: &str,
+    name: &str,
+    fragment: Option<&str>,
+) -> Result<(String, String, Prompt)> {
     let (key, rec) = store.by_alias(name)?;
     if rec.role.as_deref() != Some("worker") {
         bail!("{name:?} is not a worker; zag only answers workers' prompts");
@@ -211,7 +271,10 @@ fn blocked_prompt(store: &Store, session: &str, me: &str, name: &str, fragment: 
 fn after(session: &str, key: &str, agent: &str, name: &str) -> Result<()> {
     std::thread::sleep(SETTLE);
     if let Ok(p) = find_prompt(&zellij::dump_screen(session, key, false)?, agent) {
-        println!("{name} still shows a confirmation prompt (the same one, or the next):\n{}", p.show());
+        println!(
+            "{name} still shows a confirmation prompt (the same one, or the next):\n{}",
+            p.show()
+        );
     }
     Ok(())
 }
@@ -225,12 +288,25 @@ pub fn approve(store: &Store, session: &str, me: &str, name: &str, fragment: &st
 }
 
 /// `zag deny`: cancel the prompt (Esc), then queue `message` for the worker, if any.
-pub fn deny(store: &Store, session: &str, me: &str, name: &str, message: Option<&str>) -> Result<()> {
+pub fn deny(
+    store: &Store,
+    session: &str,
+    me: &str,
+    name: &str,
+    message: Option<&str>,
+) -> Result<()> {
     let (key, agent, prompt) = blocked_prompt(store, session, me, name, None)?;
     zellij::write_bytes(session, &key, &[0x1b])?;
     println!("denied: {}\n{}", prompt.question, prompt.body);
     if let Some(m) = message.filter(|m| !m.trim().is_empty()) {
-        println!("{}", plugin::call(session, "send", &json!({ "from": me, "to": name, "body": m }).to_string())?);
+        println!(
+            "{}",
+            plugin::call(
+                session,
+                "send",
+                &json!({ "from": me, "to": name, "body": m }).to_string()
+            )?
+        );
     }
     after(session, &key, &agent, name)
 }
@@ -249,22 +325,46 @@ mod tests {
     #[test]
     fn clean_squeezes() {
         assert_eq!(clean("\n\n a  \n\n\n b\t\n\n"), " a\n\n b");
-        assert_eq!(clean(&format!(" {}\n x {}\n{}", "╌".repeat(200), "─".repeat(30), "─".repeat(5))), format!(" {}\n x {}\n{}", "╌".repeat(8), "─".repeat(30), "─".repeat(5)));
+        assert_eq!(
+            clean(&format!(
+                " {}\n x {}\n{}",
+                "╌".repeat(200),
+                "─".repeat(30),
+                "─".repeat(5)
+            )),
+            format!(
+                " {}\n x {}\n{}",
+                "╌".repeat(8),
+                "─".repeat(30),
+                "─".repeat(5)
+            )
+        );
     }
 
     #[test]
     fn claude_bash() {
         let p = find_prompt(CLAUDE_BASH, "claude").unwrap();
         assert_eq!(p.question, "Do you want to proceed?");
-        assert!(p.body.starts_with(" Bash command") && p.body.contains(" touch x"), "{}", p.body);
+        assert!(
+            p.body.starts_with(" Bash command") && p.body.contains(" touch x"),
+            "{}",
+            p.body
+        );
         assert!(check(CLAUDE_BASH, "claude", "touch x").is_ok());
         assert!(check(CLAUDE_BASH, "claude", "touchx").is_ok()); // whitespace is ignored
         let e = check(CLAUDE_BASH, "claude", "touch y").unwrap_err();
-        assert!(e.contains("does not contain") && e.contains("touch x"), "{e}");
+        assert!(
+            e.contains("does not contain") && e.contains("touch x"),
+            "{e}"
+        );
         // The options and the transcript above the box are not the prompt.
         assert!(check(CLAUDE_BASH, "claude", "always allow").is_err());
         assert!(check(CLAUDE_BASH, "claude", "Creating empty file").is_err());
-        assert!(check(CLAUDE_BASH, "claude", "x").unwrap_err().contains("too short"));
+        assert!(
+            check(CLAUDE_BASH, "claude", "x")
+                .unwrap_err()
+                .contains("too short")
+        );
         // An agent zag knows no prompts of.
         assert!(find_prompt(CLAUDE_BASH, "codex").is_err());
     }
@@ -275,9 +375,19 @@ mod tests {
         assert_eq!(p.question, "Do you want to create notes.txt?");
         // A command wrapped over two lines, behind a `│` gutter.
         assert!(check(CLAUDE_LONG, "claude", "dddddddddd-eeeeeeeeee").is_ok());
-        assert!(check(CLAUDE_LONG, "claude", "echo aaaaaaaaaa-bbbbbbbbbb-cccccccccc-dddddddddd-eeeeeeeeee-ffffffffff > long.txt").is_ok());
+        assert!(
+            check(
+                CLAUDE_LONG,
+                "claude",
+                "echo aaaaaaaaaa-bbbbbbbbbb-cccccccccc-dddddddddd-eeeeeeeeee-ffffffffff > long.txt"
+            )
+            .is_ok()
+        );
         assert!(check(CLAUDE_LONG, "claude", "> short.txt").is_err());
-        assert_eq!(check(CLAUDE_WORKER, "claude", "ls -l x").unwrap().question, "Do you want to proceed?");
+        assert_eq!(
+            check(CLAUDE_WORKER, "claude", "ls -l x").unwrap().question,
+            "Do you want to proceed?"
+        );
     }
 
     #[test]
@@ -293,11 +403,20 @@ mod tests {
 
     #[test]
     fn no_prompt_or_stale_prompt() {
-        let idle = "❯ 运行 touch x\n  Did not run 1 call\n  ⎿  $ touch x\n──────────\n❯\n──────────\n";
-        assert!(find_prompt(idle, "claude").unwrap_err().contains("no claude confirmation prompt"));
+        let idle =
+            "❯ 运行 touch x\n  Did not run 1 call\n  ⎿  $ touch x\n──────────\n❯\n──────────\n";
+        assert!(
+            find_prompt(idle, "claude")
+                .unwrap_err()
+                .contains("no claude confirmation prompt")
+        );
         // The prompt scrolled up with lots of output below it: not the live one.
         let stale = format!("{CLAUDE_BASH}\n{}", "output\n".repeat(20));
-        assert!(find_prompt(&stale, "claude").unwrap_err().contains("bottom"));
+        assert!(
+            find_prompt(&stale, "claude")
+                .unwrap_err()
+                .contains("bottom")
+        );
         // A box whose question is not one claude asks for permission.
         let other = CLAUDE_BASH.replace("Do you want to proceed?", "Shall we?");
         assert!(find_prompt(&other, "claude").is_err());
@@ -313,10 +432,21 @@ mod tests {
         let p = check(&generic("Yes, allow edit"), "agy", "/x/y.rs").unwrap();
         assert_eq!(p.question, "Allow this edit?");
         assert!(find_prompt(&generic("Yes"), "agy").is_ok());
-        for bad in ["Yes, and always allow", "Yes, allow for this session", "Yes, allow all edits", "Allow"] {
+        for bad in [
+            "Yes, and always allow",
+            "Yes, allow for this session",
+            "Yes, allow all edits",
+            "Allow",
+        ] {
             assert!(find_prompt(&generic(bad), "agy").is_err(), "{bad}");
         }
         // The usual command prompt, but option 1 changed: no.
-        assert!(find_prompt(&AGY_RUN.replace("1. Yes, run command", "1. Yes, always run"), "agy").is_err());
+        assert!(
+            find_prompt(
+                &AGY_RUN.replace("1. Yes, run command", "1. Yes, always run"),
+                "agy"
+            )
+            .is_err()
+        );
     }
 }

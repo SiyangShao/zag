@@ -40,7 +40,12 @@ struct AgentOpts {
 
 impl AgentOpts {
     fn overrides(self) -> config::Overrides {
-        config::Overrides { profile: self.profile, agent: self.agent, model: self.model, effort: self.effort }
+        config::Overrides {
+            profile: self.profile,
+            agent: self.agent,
+            model: self.model,
+            effort: self.effort,
+        }
     }
 }
 
@@ -109,7 +114,10 @@ enum Cmd {
         fragment: String,
     },
     /// Cancel a worker's confirmation prompt (Esc); the message, if any, is queued for it.
-    Deny { name: String, message: Option<String> },
+    Deny {
+        name: String,
+        message: Option<String>,
+    },
     /// List the profiles agents can be started with, after merging the config layers.
     Profiles,
     /// Manage zag's config file.
@@ -146,15 +154,36 @@ fn main() -> Result<()> {
             let profile = cfg.resolve(&cfg.boss, &opts.overrides())?;
             flow::up(no_focus, &profile)
         }
-        Cmd::Run { name, profile, role, boss, base, repo, prompt } => {
+        Cmd::Run {
+            name,
+            profile,
+            role,
+            boss,
+            base,
+            repo,
+            prompt,
+        } => {
             let profile = serde_json::from_str(&profile).context("_run --profile")?;
-            flow::run_agent(flow::RunArgs { name, profile, role, boss, base, repo, prompt })
+            flow::run_agent(flow::RunArgs {
+                name,
+                profile,
+                role,
+                boss,
+                base,
+                repo,
+                prompt,
+            })
         }
         Cmd::Profiles => {
-            print!("{}", config::Config::load(&std::env::current_dir()?)?.describe());
+            print!(
+                "{}",
+                config::Config::load(&std::env::current_dir()?)?.describe()
+            );
             Ok(())
         }
-        Cmd::Config { cmd: ConfigCmd::Init { project } } => config::init(project),
+        Cmd::Config {
+            cmd: ConfigCmd::Init { project },
+        } => config::init(project),
         cmd => {
             let (session, me) = zellij::me().context("not inside a zellij pane")?;
             let store = Store::open(&session)?;
@@ -171,13 +200,25 @@ fn run(cmd: Cmd, store: &Store, session: &str, me: &str) -> Result<()> {
         }
         Cmd::Send { to, body } => {
             plugin::sync(session, store)?;
-            println!("{}", plugin::call(session, "send", &json!({ "from": me, "to": to, "body": body }).to_string())?);
+            println!(
+                "{}",
+                plugin::call(
+                    session,
+                    "send",
+                    &json!({ "from": me, "to": to, "body": body }).to_string()
+                )?
+            );
         }
         Cmd::Ls => {
             plugin::sync(session, store)?;
             print!("{}", plugin::call(session, "ls", "{}")?);
         }
-        Cmd::New { name, opts, base, prompt } => {
+        Cmd::New {
+            name,
+            opts,
+            base,
+            prompt,
+        } => {
             let cfg = config::Config::load(&std::env::current_dir()?)?;
             let profile = cfg.resolve(&cfg.worker, &opts.overrides())?;
             flow::new(store, session, me, &name, &profile, &base, &prompt)?
@@ -187,7 +228,9 @@ fn run(cmd: Cmd, store: &Store, session: &str, me: &str) -> Result<()> {
         Cmd::Rm { name, force } => flow::rm(store, session, &name, force)?,
         Cmd::Screen { name, full } => approve::screen(store, session, &name, full)?,
         Cmd::Approve { name, fragment } => approve::approve(store, session, me, &name, &fragment)?,
-        Cmd::Deny { name, message } => approve::deny(store, session, me, &name, message.as_deref())?,
+        Cmd::Deny { name, message } => {
+            approve::deny(store, session, me, &name, message.as_deref())?
+        }
         Cmd::Up(_) | Cmd::Run { .. } | Cmd::Profiles | Cmd::Config { .. } => unreachable!(),
     }
     Ok(())

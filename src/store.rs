@@ -69,7 +69,11 @@ impl Store {
     }
 
     pub fn lock(&self) -> Result<Lock> {
-        let f = File::options().create(true).truncate(false).write(true).open(self.root.join("lock"))?;
+        let f = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join("lock"))?;
         f.lock()?;
         Ok(Lock(f))
     }
@@ -161,7 +165,9 @@ mod tests {
         fs::create_dir_all(root.join("panes")).unwrap();
         let store = Store { root: root.clone() };
 
-        store.save_pane("terminal_1", &PaneRecord::default()).unwrap();
+        store
+            .save_pane("terminal_1", &PaneRecord::default())
+            .unwrap();
         let dir = store.write_prompt("terminal_1", "v1").unwrap();
         assert_eq!(fs::read_to_string(dir.join("GEMINI.md")).unwrap(), "v1");
         let dir2 = store.write_prompt("terminal_1", "v2").unwrap();

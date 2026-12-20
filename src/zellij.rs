@@ -46,7 +46,11 @@ fn action_as(session: &str, as_pane: Option<&str>, args: &[&str]) -> Result<Stri
     }
     let out = cmd.output().context("running zellij")?;
     if !out.status.success() {
-        bail!("zellij action {} failed: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "zellij action {} failed: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -58,38 +62,72 @@ pub fn list_panes(session: &str) -> Result<Vec<Pane>> {
 }
 
 pub fn find_pane(session: &str, key: &str) -> Result<Option<Pane>> {
-    Ok(list_panes(session)?.into_iter().find(|p| p.key() == key && !p.exited))
+    Ok(list_panes(session)?
+        .into_iter()
+        .find(|p| p.key() == key && !p.exited))
 }
-
 
 fn parse_pane_key(out: &str) -> Result<String> {
     pane_key(out.trim()).with_context(|| format!("unexpected new-pane output: {out:?}"))
 }
 
 /// Open a pane stacked onto pane `anchor` (an existing worker), without stealing focus.
-pub fn new_pane_stacked(session: &str, anchor: &str, name: &str, cwd: &str, cmd: &[String]) -> Result<String> {
-    let mut args: Vec<&str> =
-        vec!["new-pane", "--stacked", "--near-current-pane", "--no-focus", "--name", name, "--cwd", cwd, "--"];
+pub fn new_pane_stacked(
+    session: &str,
+    anchor: &str,
+    name: &str,
+    cwd: &str,
+    cmd: &[String],
+) -> Result<String> {
+    let mut args: Vec<&str> = vec![
+        "new-pane",
+        "--stacked",
+        "--near-current-pane",
+        "--no-focus",
+        "--name",
+        name,
+        "--cwd",
+        cwd,
+        "--",
+    ];
     args.extend(cmd.iter().map(String::as_str));
     parse_pane_key(&action_as(session, Some(anchor), &args)?)
 }
 
 /// Open a tab running `cmd`; returns the tab id.
-pub fn new_tab_cmd(session: &str, tab: &str, cwd: &str, cmd: &[String], no_focus: bool) -> Result<u64> {
+pub fn new_tab_cmd(
+    session: &str,
+    tab: &str,
+    cwd: &str,
+    cmd: &[String],
+    no_focus: bool,
+) -> Result<u64> {
     let mut args: Vec<&str> = vec!["new-tab", "--name", tab, "--cwd", cwd];
     if no_focus {
         args.push("--no-focus");
     }
     args.push("--");
     args.extend(cmd.iter().map(String::as_str));
-    action(session, &args)?.trim().parse().context("unexpected new-tab output")
+    action(session, &args)?
+        .trim()
+        .parse()
+        .context("unexpected new-tab output")
 }
 
 /// A background tab whose only pane runs `cmd`; the pane gets `pane_name`. Returns the pane key.
-pub fn new_tab_pane(session: &str, tab: &str, pane_name: &str, cwd: &str, cmd: &[String]) -> Result<String> {
+pub fn new_tab_pane(
+    session: &str,
+    tab: &str,
+    pane_name: &str,
+    cwd: &str,
+    cmd: &[String],
+) -> Result<String> {
     let tab_id = new_tab_cmd(session, tab, cwd, cmd, true)?;
     for _ in 0..20 {
-        if let Some(p) = list_panes(session)?.into_iter().find(|p| p.tab_id == Some(tab_id)) {
+        if let Some(p) = list_panes(session)?
+            .into_iter()
+            .find(|p| p.tab_id == Some(tab_id))
+        {
             let key = p.key();
             action(session, &["rename-pane", "--pane-id", &key, pane_name])?;
             return Ok(key);
