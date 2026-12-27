@@ -76,6 +76,9 @@ struct State {
     delivered: BTreeMap<u32, u128>,
     /// panes waiting for the Enter after a paste
     pending_enter: Vec<(u32, u128)>,
+    /// A cancelled Enter can leave text in the editor. Wait for a new turn
+    /// before pasting anything else into that pane.
+    paused: BTreeSet<u32>,
     /// pane id -> when its current turn started (launched, typed into by us, or seen working)
     turn_start: BTreeMap<u32, u128>,
     timers: usize,
@@ -176,6 +179,7 @@ impl State {
         self.worked.remove(&id);
         self.turn_start.remove(&id);
         self.unavailable.remove(&id);
+        self.paused.remove(&id);
         self.updated.remove(&id);
         self.status.remove(&id);
         self.dead.insert(id);
@@ -210,6 +214,7 @@ impl State {
             self.dead.remove(&id);
             self.delivered.remove(&id);
             self.pending_enter.retain(|(p, _)| *p != id);
+            self.paused.remove(&id);
             self.turn_start.insert(id, now_ms());
             if self.status.get(&id).is_none_or(|s| s == "-") {
                 self.fresh.insert(id);
@@ -244,7 +249,7 @@ impl State {
 
     // Check again immediately before each input, especially the delayed Enter.
     fn accepts_input(&self, id: u32) -> bool {
-        self.granted == Some(true) && self.agents.contains_key(&id)
+        self.granted == Some(true) && self.agents.contains_key(&id) && !self.paused.contains(&id)
             && matches!(self.state(id), "idle" | "done" | "error")
             && get_pane_info(PaneId::Terminal(id)).is_some_and(|p| {
                 !p.exited && p.program_status.iter().find(|r| r.is_root())
@@ -322,6 +327,7 @@ impl State {
                     }
                     let notified_blocked = if state != "blocked" { self.clear_blocked(id) } else { false };
                     if state == "working" {
+                        self.paused.remove(&id);
                         self.delivered.remove(&id);
                         // A turn we did not start (the user typed into the pane) starts now. Seen
                         // mid-turn with no history (the plugin restarted): its start is unknown, leave it out.
@@ -423,8 +429,9 @@ impl State {
             if self.accepts_input(id) {
                 write_to_pane_id(b"\r".to_vec(), PaneId::Terminal(id));
             } else {
+                self.paused.insert(id);
                 self.delivered.remove(&id);
-                self.tell_boss(id, format!("[zag] worker `{}` 粘贴后状态已变化或未知，已取消回车，请检查窗格。", self.label(id)));
+                self.tell_boss(id, format!("[zag] worker `{}` 粘贴后状态已变化或未知，已取消回车。请检查输入框并手动开始新一轮以恢复投递。", self.label(id)));
             }
         }
         self.pending_enter = wait;
@@ -435,13 +442,14 @@ impl State {
         for (id, a) in &self.agents {
             let boss = self.boss_id(a).map(|b| self.label(b)).unwrap_or_default();
             out.push_str(&format!(
-                "{:<14} {:<7} terminal_{:<4} {:<9} {:<34} queued={} {}\n",
+                "{:<14} {:<7} terminal_{:<4} {:<9} {:<34} queued={} {}{}\n",
                 a.name,
                 a.role,
                 id,
                 self.state(*id),
                 a.profile.as_deref().unwrap_or("-"),
                 self.queue.get(id).map_or(0, Vec::len),
+                if self.paused.contains(id) { "paused " } else { "" },
                 if boss.is_empty() { String::new() } else { format!("boss={boss}") }
             ));
         }
