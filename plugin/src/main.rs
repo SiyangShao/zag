@@ -52,9 +52,15 @@ struct Blocked {
     notified: bool,
 }
 
+enum Pause {
+    AwaitIdle,
+    AwaitTurn,
+}
+
 #[derive(Default)]
 struct State {
     granted: Option<bool>,
+    requested_permissions: bool,
     last_manifest: Option<u128>,
     /// A failed direct lookup suspends input without losing the previous transition.
     unavailable: BTreeSet<u32>,
@@ -78,7 +84,7 @@ struct State {
     pending_enter: Vec<(u32, u128)>,
     /// A cancelled Enter can leave text in the editor. Wait for a new turn
     /// before pasting anything else into that pane.
-    paused: BTreeSet<u32>,
+    paused: BTreeMap<u32, Pause>,
     /// pane id -> when its current turn started (launched, typed into by us, or seen working)
     turn_start: BTreeMap<u32, u128>,
     timers: usize,
@@ -91,7 +97,10 @@ struct State {
 register_shared_plugin!(State);
 
 fn now_ms() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 fn pane_num(key: &str) -> Option<u32> {
@@ -99,13 +108,23 @@ fn pane_num(key: &str) -> Option<u32> {
     key.strip_prefix("terminal_").unwrap_or(key).parse().ok()
 }
 
+fn input_ready(state: &str) -> bool {
+    matches!(state, "idle" | "done" | "error")
+}
+
 impl State {
     fn by_name(&self, name: &str) -> Option<u32> {
-        self.agents.iter().find(|(_, a)| a.name == name).map(|(id, _)| *id)
+        self.agents
+            .iter()
+            .find(|(_, a)| a.name == name)
+            .map(|(id, _)| *id)
     }
 
     fn label(&self, id: u32) -> String {
-        self.agents.get(&id).map(|a| a.name.clone()).unwrap_or_else(|| format!("terminal_{id}"))
+        self.agents
+            .get(&id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| format!("terminal_{id}"))
     }
 
     fn boss_id(&self, a: &Agent) -> Option<u32> {
@@ -194,8 +213,9 @@ impl State {
             if self.dead.contains(&id)
                 || self.agents.contains_key(&id)
                 || self.by_name(&a.name).is_some()
-                || (!self.status.contains_key(&id) && (self.granted != Some(true)
-                    || get_pane_info(PaneId::Terminal(id)).is_none_or(|p| p.exited)))
+                || (!self.status.contains_key(&id)
+                    && (self.granted != Some(true)
+                        || get_pane_info(PaneId::Terminal(id)).is_none_or(|p| p.exited)))
             {
                 return Ok(());
             }
@@ -232,9 +252,13 @@ impl State {
 
     /// Tell a worker's boss something about the worker.
     fn tell_boss(&mut self, worker: u32, text: String) {
-        let Some(boss) = self.agents.get(&worker).and_then(|a| self.boss_id(a)) else { return };
+        let Some(boss) = self.agents.get(&worker).and_then(|a| self.boss_id(a)) else {
+            return;
+        };
         if !self.dead.contains(&boss)
-            && (self.last_manifest.is_none() || self.status.contains_key(&boss) || self.agents.contains_key(&boss))
+            && (self.last_manifest.is_none()
+                || self.status.contains_key(&boss)
+                || self.agents.contains_key(&boss))
         {
             self.enqueue(boss, text);
         }
@@ -249,28 +273,35 @@ impl State {
 
     // Check again immediately before each input, especially the delayed Enter.
     fn accepts_input(&self, id: u32) -> bool {
-        self.granted == Some(true) && self.agents.contains_key(&id) && !self.paused.contains(&id)
-            && matches!(self.state(id), "idle" | "done" | "error")
+        self.granted == Some(true)
+            && self.agents.contains_key(&id)
+            && !self.paused.contains_key(&id)
+            && input_ready(self.state(id))
             && get_pane_info(PaneId::Terminal(id)).is_some_and(|p| {
-                !p.exited && p.program_status.iter().find(|r| r.is_root())
-                    .and_then(|r| r.state.as_ref()).is_some_and(|s| matches!(s.as_str(), "idle" | "done" | "error"))
+                !p.exited
+                    && p.program_status
+                        .iter()
+                        .find(|r| r.is_root())
+                        .and_then(|r| r.state.as_ref())
+                        .is_some_and(|s| input_ready(s.as_str()))
             })
     }
 
     // A shared plugin can miss updates before attach or after a client disconnects.
     fn refresh(&mut self, force: bool) {
-        let recent = self.last_manifest.is_some_and(|t| now_ms().saturating_sub(t) < 3000);
+        let recent = self
+            .last_manifest
+            .is_some_and(|t| now_ms().saturating_sub(t) < 3000);
         if (!force && recent && self.fresh.is_empty() && self.unavailable.is_empty())
-            || self.granted != Some(true) || self.agents.is_empty() {
+            || self.granted != Some(true)
+            || self.agents.is_empty()
+        {
             return;
         }
         let mut panes = Vec::new();
-        self.unavailable.clear();
         for &id in self.agents.keys() {
             if let Some(p) = get_pane_info(PaneId::Terminal(id)) {
                 panes.push(p);
-            } else {
-                self.unavailable.insert(id);
             }
         }
         self.on_panes(panes.into_iter());
@@ -291,7 +322,10 @@ impl State {
                     format!("{kind} {text}").trim().to_string()
                 })
                 .unwrap_or_default();
-            seen.insert(p.id, (state, detail, p.exited, root.map_or(0, |r| r.updated_ms)));
+            seen.insert(
+                p.id,
+                (state, detail, p.exited, root.map_or(0, |r| r.updated_ms)),
+            );
         }
 
         let ids: Vec<u32> = self.agents.keys().copied().collect();
@@ -299,18 +333,46 @@ impl State {
             let is_worker = self.agents.get(&id).is_some_and(|a| a.role == "worker");
             let name = self.label(id);
             match seen.get(&id) {
-                None if self.unavailable.contains(&id) => continue,
-                None | Some((_, _, true, _)) => {
+                // Zellij can publish an intermediate manifest while moving a
+                // pane between tabs. A lookup timeout is also indistinguishable
+                // from absence. Suspend input until a new sample or PaneClosed.
+                None => {
+                    self.unavailable.insert(id);
+                    continue;
+                }
+                Some((_, _, true, _)) => {
                     if is_worker {
-                        self.tell_boss(id, format!("[zag] worker `{name}` 的 pane 已退出或被关闭。"));
+                        self.tell_boss(
+                            id,
+                            format!("[zag] worker `{name}` 的 pane 已退出或被关闭。"),
+                        );
                     }
                     self.forget_pane(id);
                 }
                 Some((state, detail, false, updated)) => {
+                    self.unavailable.remove(&id);
+                    // The first working sample may be why Enter was cancelled, or
+                    // just a continuation after a prompt. Observe idle first.
+                    if let Some(pause) = self.paused.get_mut(&id) {
+                        if state == "working" && matches!(pause, Pause::AwaitTurn) {
+                            self.paused.remove(&id);
+                        } else {
+                            *pause = if input_ready(state) {
+                                Pause::AwaitTurn
+                            } else {
+                                Pause::AwaitIdle
+                            };
+                        }
+                    }
                     let prev = self.status.get(&id).cloned().unwrap_or_else(|| "-".into());
                     let was_fresh = state != "-" && self.fresh.remove(&id);
-                    let newer = self.updated.insert(id, *updated).is_some_and(|t| *updated > t);
-                    let fast_done = state == "done" && newer && self.delivered.contains_key(&id)
+                    let newer = self
+                        .updated
+                        .insert(id, *updated)
+                        .is_some_and(|t| *updated > t);
+                    let fast_done = state == "done"
+                        && newer
+                        && self.delivered.contains_key(&id)
                         && !self.pending_enter.iter().any(|(p, _)| *p == id);
                     if state == &prev && !fast_done {
                         if is_worker && state == "blocked" {
@@ -325,9 +387,12 @@ impl State {
                         }
                         continue;
                     }
-                    let notified_blocked = if state != "blocked" { self.clear_blocked(id) } else { false };
+                    let notified_blocked = if state != "blocked" {
+                        self.clear_blocked(id)
+                    } else {
+                        false
+                    };
                     if state == "working" {
-                        self.paused.remove(&id);
                         self.delivered.remove(&id);
                         // A turn we did not start (the user typed into the pane) starts now. Seen
                         // mid-turn with no history (the plugin restarted): its start is unknown, leave it out.
@@ -339,8 +404,14 @@ impl State {
                         }
                     }
                     let stopped = match state.as_str() {
-                        "done" => matches!(prev.as_str(), "working" | "blocked") || was_fresh || fast_done,
-                        "idle" => prev == "working" || (prev == "blocked" && (self.worked.contains(&id) || notified_blocked)),
+                        "done" => {
+                            matches!(prev.as_str(), "working" | "blocked") || was_fresh || fast_done
+                        }
+                        "idle" => {
+                            prev == "working"
+                                || (prev == "blocked"
+                                    && (self.worked.contains(&id) || notified_blocked))
+                        }
                         _ => false,
                     };
                     if is_worker && stopped {
@@ -359,7 +430,10 @@ impl State {
                             .remove(&id)
                             .map(|t| format!("（本轮开始于 {}）", t.div_ceil(1000)))
                             .unwrap_or_default();
-                        self.tell_boss(id, format!("[zag] worker `{name}` 停下了{since}。报告：{report}"));
+                        self.tell_boss(
+                            id,
+                            format!("[zag] worker `{name}` 停下了{since}。报告：{report}"),
+                        );
                     }
                     if is_worker && state == "blocked" {
                         self.blocked.insert(
@@ -380,9 +454,21 @@ impl State {
             }
         }
         self.status.retain(|id, _| self.unavailable.contains(id));
-        self.status.extend(seen.into_iter()
-            .filter_map(|(id, (state, _, exited, _))| (!exited).then_some((id, state))));
-        self.queue.retain(|id, _| self.status.contains_key(id) || self.agents.contains_key(id));
+        self.status.extend(
+            seen.into_iter()
+                .filter_map(|(id, (state, _, exited, _))| (!exited).then_some((id, state))),
+        );
+        // A transient prompt or busy state invalidates the paste even if the
+        // pane is idle again by the time the Enter timer fires.
+        for (id, at) in std::mem::take(&mut self.pending_enter) {
+            if input_ready(self.state(id)) {
+                self.pending_enter.push((id, at));
+            } else {
+                self.cancel_enter(id);
+            }
+        }
+        self.queue
+            .retain(|id, _| self.status.contains_key(id) || self.agents.contains_key(id));
         self.flush_blocked();
         self.deliver();
     }
@@ -399,10 +485,18 @@ impl State {
             .filter(|(_, q)| !q.is_empty())
             .map(|(id, _)| *id)
             .filter(|id| !self.pending_enter.iter().any(|(p, _)| p == id))
-            .filter(|id| self.delivered.get(id).is_none_or(|t| now.saturating_sub(*t) > AWAIT_MS))
-            .filter(|id| self.accepts_input(*id))
+            .filter(|id| {
+                self.delivered
+                    .get(id)
+                    .is_none_or(|t| now.saturating_sub(*t) > AWAIT_MS)
+            })
             .collect();
         for id in ready {
+            // Each Zellij lookup and write can block. Check this pane after
+            // previous writes and time the Enter from its own completed paste.
+            if !self.accepts_input(id) {
+                continue;
+            }
             let mut text = self.queue.remove(&id).unwrap_or_default().join("\n\n");
             while text.contains("\x1b[200~") || text.contains("\x1b[201~") {
                 text = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
@@ -411,12 +505,21 @@ impl State {
             bytes.extend_from_slice(text.as_bytes());
             bytes.extend_from_slice(b"\x1b[201~");
             write_to_pane_id(bytes, PaneId::Terminal(id));
+            let now = now_ms();
             self.delivered.insert(id, now);
             // The pane was idle: what we just typed starts its next turn.
             self.turn_start.insert(id, now);
             self.pending_enter.push((id, now));
         }
         self.arm_enter();
+    }
+
+    fn cancel_enter(&mut self, id: u32) {
+        self.paused.insert(id, Pause::AwaitIdle);
+        self.delivered.remove(&id);
+        // The cancelled paste cannot date the next, manually started turn.
+        self.turn_start.remove(&id);
+        self.tell_boss(id, format!("[zag] worker `{}` 粘贴后状态已变化或未知，已取消回车。请检查输入框并手动开始新一轮以恢复投递。", self.label(id)));
     }
 
     fn flush_enters(&mut self) {
@@ -429,9 +532,7 @@ impl State {
             if self.accepts_input(id) {
                 write_to_pane_id(b"\r".to_vec(), PaneId::Terminal(id));
             } else {
-                self.paused.insert(id);
-                self.delivered.remove(&id);
-                self.tell_boss(id, format!("[zag] worker `{}` 粘贴后状态已变化或未知，已取消回车。请检查输入框并手动开始新一轮以恢复投递。", self.label(id)));
+                self.cancel_enter(id);
             }
         }
         self.pending_enter = wait;
@@ -449,8 +550,16 @@ impl State {
                 self.state(*id),
                 a.profile.as_deref().unwrap_or("-"),
                 self.queue.get(id).map_or(0, Vec::len),
-                if self.paused.contains(id) { "paused " } else { "" },
-                if boss.is_empty() { String::new() } else { format!("boss={boss}") }
+                if self.paused.contains_key(id) {
+                    "paused "
+                } else {
+                    ""
+                },
+                if boss.is_empty() {
+                    String::new()
+                } else {
+                    format!("boss={boss}")
+                }
             ));
         }
         out
@@ -486,13 +595,18 @@ impl State {
             }
             "send" => {
                 let m: Send = serde_json::from_str(payload).map_err(bad)?;
-                let to = self.by_name(&m.to).ok_or_else(|| format!("no agent named {:?}", m.to))?;
+                let to = self
+                    .by_name(&m.to)
+                    .ok_or_else(|| format!("no agent named {:?}", m.to))?;
                 let from = pane_num(&m.from).map(|f| self.label(f)).unwrap_or(m.from);
                 self.enqueue(to, format!("[zag] 来自 `{from}` 的消息：\n{}", m.body));
                 self.deliver();
                 let state = self.state(to);
                 Ok(if self.queue.get(&to).is_some_and(|q| !q.is_empty()) {
-                    format!("queued for {} (it is {state}); delivered when it is idle", m.to)
+                    format!(
+                        "queued for {} (it is {state}); delivered when it is idle",
+                        m.to
+                    )
                 } else {
                     format!("pasted to {} (submission pending)", m.to)
                 })
@@ -501,7 +615,9 @@ impl State {
             // `terminal_<id> <state>` of one agent, by name.
             "status" => {
                 let name = payload.trim();
-                let id = self.by_name(name).ok_or_else(|| format!("no agent named {name:?}"))?;
+                let id = self
+                    .by_name(name)
+                    .ok_or_else(|| format!("no agent named {name:?}"))?;
                 Ok(format!("terminal_{id} {}", self.state(id)))
             }
             other => Err(format!("unknown command {other}")),
@@ -532,12 +648,12 @@ impl ZellijSharedPlugin for State {
     }
 
     fn load(&mut self, _config: BTreeMap<String, String>) {
-        request_permission(&[
-            PermissionType::ReadApplicationState,
-            PermissionType::ReadCliPipes,
-            PermissionType::WriteToStdin,
+        subscribe(&[
+            EventType::PaneUpdate,
+            EventType::PaneClosed,
+            EventType::PermissionRequestResult,
+            EventType::Timer,
         ]);
-        subscribe(&[EventType::PaneUpdate, EventType::PaneClosed, EventType::PermissionRequestResult, EventType::Timer]);
     }
 
     fn update(&mut self, event: Event, _context: EventContext) -> RenderResponse {
@@ -554,12 +670,14 @@ impl ZellijSharedPlugin for State {
             }
             Event::PaneUpdate(manifest) => {
                 self.last_manifest = Some(now_ms());
-                self.unavailable.clear();
                 self.on_panes(manifest.panes.into_values().flatten());
                 RenderResponse::Nothing
             }
             Event::PaneClosed(PaneId::Terminal(id)) if self.agents.contains_key(&id) => {
-                self.tell_boss(id, format!("[zag] worker `{}` 的 pane 已退出或被关闭。", self.label(id)));
+                self.tell_boss(
+                    id,
+                    format!("[zag] worker `{}` 的 pane 已退出或被关闭。", self.label(id)),
+                );
                 self.forget_pane(id);
                 RenderResponse::Nothing
             }
@@ -579,7 +697,19 @@ impl ZellijSharedPlugin for State {
     }
 
     fn pipe(&mut self, msg: PipeMessage, _context: EventContext) -> RenderResponse {
-        let PipeSource::Cli(id) = &msg.source else { return RenderResponse::Nothing };
+        let PipeSource::Cli(id) = &msg.source else {
+            return RenderResponse::Nothing;
+        };
+        // Shared-plugin load runs before the first pane slot exists. Request
+        // from the first CLI pipe so Zellij can put the prompt on that slot.
+        if !self.requested_permissions {
+            self.requested_permissions = true;
+            request_permission(&[
+                PermissionType::ReadApplicationState,
+                PermissionType::ReadCliPipes,
+                PermissionType::WriteToStdin,
+            ]);
+        }
         if let Some(payload) = &msg.payload {
             let out = match self.handle(&msg.name, payload) {
                 Ok(s) => s,
@@ -597,5 +727,107 @@ impl ZellijSharedPlugin for State {
         } else {
             println!("zag plugin running · {} agents", self.agents.len());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observe(s: &mut State, state: &str) {
+        let boss = PaneInfo {
+            id: 1,
+            ..Default::default()
+        };
+        let mut worker = PaneInfo {
+            id: 2,
+            program_status: vec![Default::default()],
+            ..Default::default()
+        };
+        worker.program_status[0].state = serde_json::from_value(serde_json::json!(state)).unwrap();
+        s.on_panes([boss, worker].into_iter());
+    }
+
+    fn after_paste() -> State {
+        let mut s = State::default();
+        s.handle(
+            "register",
+            r#"{"pane":"2","name":"w","role":"worker","boss":"1"}"#,
+        )
+        .unwrap();
+        observe(&mut s, "Idle");
+        s.delivered.insert(2, 0);
+        s.turn_start.insert(2, 0);
+        s.pending_enter.push((2, 0));
+        s.enter_armed = true;
+        s.granted = Some(true);
+        s.enqueue(2, "next".into());
+        s
+    }
+
+    #[test]
+    fn a_move_between_tabs_does_not_forget_the_worker_or_its_queue() {
+        let mut s = after_paste();
+        s.granted = Some(false);
+        s.pending_enter.clear();
+        observe(&mut s, "Working");
+        s.on_panes(std::iter::empty());
+        assert_eq!(s.state(2), "-");
+        assert_eq!(s.by_name("w"), Some(2));
+        assert_eq!(s.queue[&2], ["next"]);
+        observe(&mut s, "Done");
+        assert_eq!(s.state(2), "done");
+        assert!(s.queue[&1][0].contains("停下了"));
+        s.on_panes(std::iter::once(PaneInfo {
+            id: 2,
+            exited: true,
+            ..Default::default()
+        }));
+        assert!(s.by_name("w").is_none());
+        assert!(!s.queue.contains_key(&2));
+    }
+
+    #[test]
+    fn transient_block_cancels_enter_and_keeps_next_message_queued() {
+        let mut s = after_paste();
+        observe(&mut s, "Blocked");
+        observe(&mut s, "Idle");
+        assert!(s.pending_enter.is_empty());
+        assert!(!s.delivered.contains_key(&2));
+        assert!(!s.turn_start.contains_key(&2));
+        assert!(s.paused.contains_key(&2));
+        assert_eq!(s.queue[&2], ["next"]);
+        s.flush_enters();
+        assert_eq!(s.queue[&1].len(), 1);
+        assert!(s.queue[&1][0].contains("已取消回车"));
+        observe(&mut s, "Working");
+        assert!(!s.paused.contains_key(&2));
+        assert!(s.turn_start[&2] > 0);
+    }
+
+    #[test]
+    fn returning_from_a_prompt_does_not_start_a_new_turn() {
+        let mut s = after_paste();
+        observe(&mut s, "Blocked");
+        s.flush_enters();
+        observe(&mut s, "Working");
+        observe(&mut s, "Done");
+        assert!(s.paused.contains_key(&2));
+        assert_eq!(s.queue[&2], ["next"]);
+    }
+
+    #[test]
+    fn failed_final_check_needs_a_new_idle_sample_before_resuming() {
+        let mut s = after_paste();
+        observe(&mut s, "Idle");
+        assert_eq!(s.pending_enter, [(2, 0)]);
+        s.granted = Some(false);
+        s.flush_enters();
+        s.granted = Some(true);
+        observe(&mut s, "Working");
+        assert!(s.paused.contains_key(&2));
+        observe(&mut s, "Done");
+        observe(&mut s, "Working");
+        assert!(!s.paused.contains_key(&2));
     }
 }
