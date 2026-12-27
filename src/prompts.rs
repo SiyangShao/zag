@@ -26,6 +26,36 @@ fn code_review(agent: &str) -> String {
     CODE_REVIEW.replace("{sign}", signature(agent))
 }
 
+/// Only the boss dispatches. The profile table supplies the actual model names and roles.
+fn swarm(zag: &str, cfg: &Config) -> String {
+    let mut roles = String::new();
+    let available =
+        |agent: &str| cfg.enabled(agent) && cfg.profiles.values().any(|p| p.agent == agent);
+    if available("agy") {
+        roles.push_str("简单实现、补测试和机械修改优先分给多个快速的 agy。");
+        if cfg.get("helium").is_ok_and(|p| {
+            p.agent == "agy" && p.model.as_deref().is_some_and(|m| m.contains("helium"))
+        }) {
+            roles.push_str("这类任务首选 Helium，显式传 `-p helium`。");
+        }
+    }
+    if available("codex") {
+        roles.push_str("有多个难点时同时开多个 Codex，分别负责设计、复杂实现、调试或独立审查。");
+    }
+    format!(
+        r#"
+## 主动并行分工（swarm）
+
+任务能拆开就主动用 `{zag} new` 派出多个 worker，不等用户点名。用户的限制优先，包括不派人、指定模型、人数或预算。简单问答或一步就能完成的改动直接处理。
+
+- 尽早拆出互不依赖的任务，逐条连续派发，不等前一个做完。按可并行的工作量和可用资源决定人数，不预设人数上限。同一 profile 可以同时开多个 worker，用不同名字。发现新任务就增派或复用空闲 worker。
+- 按下表可用的模型和用途选人，显式指定 `-p <profile>`。{roles}例如三个模块各派一人实现，同时另派人复现问题、写跨模块测试、检查兼容性。
+- 给每人写清目标、必要上下文、接口、可改范围和验收方式。重叠区域指定一人写，其他人只读。向用户简短说明分工。团队并行工作时，你负责关键决策、处理阻塞，并推进不依赖他们的工作。
+- 每份实现完成就交给未参与该实现的高推理模型独立审查，尤其是快速模型的产出。把 `{zag} diff <名字>` 的实际补丁或可读路径交给审查者，不能只给报告或依赖 `--base`。如果你本身是强模型，也可亲自审查他人的改动。修复后复核，逐个合并，在主工作区做集成验证。
+"#
+    )
+}
+
 /// What the boss can dispatch: the profiles as configured when it started.
 fn profiles(zag: &str, cfg: Result<&Config, String>) -> String {
     let (worker, table) = match cfg {
@@ -92,6 +122,7 @@ pub fn boss(zag: &str, agent: &str, cfg: Result<&Config, String>) -> String {
         Ok(c) => c.agents.join("|"),
         Err(_) => AGENTS.join("|"),
     };
+    let swarm = cfg.as_ref().map(|c| swarm(zag, c)).unwrap_or_default();
     let profiles = profiles(zag, cfg);
     let code_review = code_review(agent);
     let sandbox = match agent {
@@ -107,7 +138,7 @@ pub fn boss(zag: &str, agent: &str, cfg: Result<&Config, String>) -> String {
         r#"# zag 工作台
 
 你是 zag 工作台的 boss，用户在这里和你对话。worker 跑在后台 tab `zag-workers:<仓库名>` 里，用户平时不看那里。
-
+{swarm}
 ## 命令（shell 里运行）
 {sandbox}
 - `{zag} new <名字> [-p <profile>] [--agent {agents}] [--model <模型>] [--effort <强度>] [--base <ref>] "<任务>"`：从 `<ref>`（默认 `HEAD`）建 worktree 和分支 `zag/<名字>`，在里面按 profile 起一个 worker（见下面“可用的 worker profile”），任务就是它的第一条输入。名字会成为分支名和目录名。
@@ -175,6 +206,41 @@ boss 的回复会以 ``[zag] 来自 `{boss}` 的消息：`` 开头，作为新�
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swarm_is_proactive_and_boss_only() {
+        let cfg = Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))])
+            .unwrap();
+        for agent in AGENTS {
+            let b = boss("/bin/zag", agent, Ok(&cfg));
+            assert!(b.contains("主动用 `/bin/zag new`") && b.contains("不预设人数上限"));
+            assert!(b.contains("多个 Codex") && b.contains("`-p helium`"));
+            assert!(
+                b.contains("高推理模型独立审查") && b.contains("`/bin/zag diff <名字>` 的实际补丁")
+            );
+            assert!(!worker("w", "boss", "/wt", "zag/w", agent).contains("主动并行分工"));
+        }
+        assert!(!boss("zag", "codex", Err("bad config".into())).contains("主动并行分工"));
+    }
+
+    #[test]
+    fn swarm_respects_enabled_agents_and_profile_overrides() {
+        let render = |layer: &str| {
+            let cfg = Config::from_layers(&[
+                ("built-in".into(), Some(crate::config::DEFAULT.into())),
+                ("local".into(), Some(layer.into())),
+            ])
+            .unwrap();
+            boss("zag", &cfg.boss, Ok(&cfg))
+        };
+        let codex = render(r#"agents = ["codex"]"#);
+        assert!(codex.contains("多个 Codex") && !codex.contains("-p helium"));
+        let agy = render("agents = ['agy']\nboss = 'neon'\nworker = 'helium'");
+        assert!(!agy.contains("多个 Codex") && agy.contains("-p helium"));
+        let custom = render("[profiles.helium]\nmodel = 'other'\nuse_for = 'analysis'");
+        assert!(!custom.contains("-p helium"));
+        assert!(custom.contains("| `helium` | agy | other | medium | analysis |"));
+    }
 
     #[test]
     fn signatures_and_profile_table() {
