@@ -121,6 +121,7 @@ fn session_var(key: &OsStr) -> bool {
                 | b"TERM_PROGRAM"
                 | b"TERM_PROGRAM_VERSION"
                 | b"XDG_RUNTIME_DIR"
+                | b"XDG_CACHE_HOME" // Zellij resolves session names via its cache.
                 | b"XDG_SESSION_TYPE"
                 | b"SSH_AUTH_SOCK"
                 | b"DISPLAY"

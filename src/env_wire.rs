@@ -6,14 +6,15 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::unistd::{geteuid, mkdtemp};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_SIZE: usize = 16 * 1024 * 1024;
 
 struct SocketDir(PathBuf);
 
@@ -38,9 +39,57 @@ fn check_peer(stream: &UnixStream) -> Result<()> {
     Ok(())
 }
 
+// Socket timeouts reset on each partial read/write. Use one deadline across
+// the frame, including retries after interrupted system calls.
+fn retry_until<T>(
+    socket: &impl AsFd,
+    event: PollFlags,
+    deadline: Instant,
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> Result<T> {
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .context("environment socket timed out")?;
+        match operation() {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            result => return Ok(result?),
+        }
+        let mut fds = [PollFd::new(socket.as_fd(), event)];
+        // poll rounds down to milliseconds. Don't spin for the final fraction.
+        let timeout = PollTimeout::try_from(remaining.as_millis().max(1))?;
+        match poll(&mut fds, timeout) {
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 pub fn send<T>(
     vars: impl Iterator<Item = (OsString, OsString)>,
     launch: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
+    // Check the receiver's size limit before launching a pane. Unix environ
+    // entries are KEY=VALUE followed by NUL, prefixed here by a frame length.
+    let mut data = Vec::new();
+    for (key, value) in vars {
+        ensure!(
+            data.len() + key.len() + value.len() + 2 <= MAX_SIZE,
+            "oversized launch environment"
+        );
+        data.extend_from_slice(key.as_bytes());
+        data.push(b'=');
+        data.extend_from_slice(value.as_bytes());
+        data.push(0);
+    }
+    send_frame(&data, launch, TIMEOUT)
+}
+
+fn send_frame<T>(
+    data: &[u8],
+    launch: impl FnOnce(&str) -> Result<T>,
+    timeout: Duration,
 ) -> Result<T> {
     // mkdtemp creates the directory with mode 0700. Keep the path short for macOS.
     let dir = SocketDir(mkdtemp("/tmp/zag-env-XXXXXX")?);
@@ -49,48 +98,59 @@ pub fn send<T>(
     listener.set_nonblocking(true)?;
     // Zellij returns the tab/pane id without waiting for the command to exit.
     let result = launch(path.to_str().unwrap())?;
-    let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
-    ensure!(
-        poll(&mut fds, PollTimeout::try_from(TIMEOUT)?)? > 0,
-        "timed out waiting for the new zag pane"
-    );
-    let (mut stream, _) = listener.accept()?;
+    let deadline = Instant::now() + timeout;
+    let (stream, _) = retry_until(&listener, PollFlags::POLLIN, deadline, || listener.accept())
+        .context("waiting for the new zag pane")?;
     drop(listener);
     drop(dir);
     check_peer(&stream)?;
-    // BSD sockets can inherit O_NONBLOCK from the listener.
-    stream.set_nonblocking(false)?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
-
-    // Unix environ entries are KEY=VALUE followed by NUL. The byte count detects
-    // truncated transfers even if the last received entry happens to be complete.
-    let mut data = Vec::new();
-    for (key, value) in vars {
-        data.extend_from_slice(key.as_bytes());
-        data.push(b'=');
-        data.extend_from_slice(value.as_bytes());
-        data.push(0);
+    stream.set_nonblocking(true)?;
+    let size = u32::try_from(data.len())?.to_le_bytes();
+    for mut bytes in [size.as_slice(), data] {
+        while !bytes.is_empty() {
+            let n = retry_until(&stream, PollFlags::POLLOUT, deadline, || {
+                (&stream).write(bytes)
+            })?;
+            ensure!(n > 0, "could not write launch environment");
+            bytes = &bytes[n..];
+        }
     }
-    stream.write_all(&u32::try_from(data.len())?.to_le_bytes())?;
-    stream.write_all(&data)?;
     Ok(result)
 }
 
 pub fn receive(path: &str) -> Result<Vec<(OsString, OsString)>> {
-    let mut stream = UnixStream::connect(path)?;
+    let stream = UnixStream::connect(path)?;
     check_peer(&stream)?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
+    read_environment(stream, Instant::now() + TIMEOUT)
+}
+
+fn read_environment(stream: UnixStream, deadline: Instant) -> Result<Vec<(OsString, OsString)>> {
+    stream.set_nonblocking(true)?;
+    let read_exact = |mut bytes: &mut [u8]| -> Result<()> {
+        while !bytes.is_empty() {
+            let n = retry_until(&stream, PollFlags::POLLIN, deadline, || {
+                (&stream).read(bytes)
+            })?;
+            ensure!(n > 0, "truncated launch environment");
+            bytes = &mut bytes[n..];
+        }
+        Ok(())
+    };
     let mut size = [0; 4];
-    stream.read_exact(&mut size)?;
+    read_exact(&mut size)?;
     let size = u32::from_le_bytes(size) as usize;
-    ensure!(size <= 16 * 1024 * 1024, "oversized launch environment");
+    ensure!(size <= MAX_SIZE, "oversized launch environment");
     let mut data = vec![0; size];
-    stream.read_exact(&mut data)?;
+    read_exact(&mut data)?;
     let mut vars = Vec::new();
-    for entry in data.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+    for entry in data.split_inclusive(|&b| b == 0) {
+        let entry = entry
+            .strip_suffix(&[0])
+            .context("unterminated environment entry")?;
         let eq = entry
             .iter()
             .position(|&b| b == b'=')
+            .filter(|&pos| pos > 0)
             .context("invalid environment entry")?;
         let key = OsStr::from_bytes(&entry[..eq]);
         let value = OsStr::from_bytes(&entry[eq + 1..]);
@@ -135,5 +195,62 @@ mod tests {
         });
         assert_eq!(result.unwrap_err().to_string(), "launch failed");
         assert!(!Path::new(&path).parent().unwrap().exists());
+    }
+
+    #[test]
+    fn missing_pane_times_out_and_cleans_up() {
+        let mut path = String::new();
+        let result = send_frame(
+            &[],
+            |socket| {
+                path = socket.to_owned();
+                Ok(())
+            },
+            Duration::from_millis(20),
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
+        assert!(!Path::new(&path).parent().unwrap().exists());
+    }
+
+    #[test]
+    fn malformed_environment_is_not_applied() {
+        for data in [b"A=1\0B=2".as_slice(), b"A=1\0\0", b"=bad\0"] {
+            let (mut sender, reader) = UnixStream::pair().unwrap();
+            sender
+                .write_all(&(data.len() as u32).to_le_bytes())
+                .unwrap();
+            sender.write_all(data).unwrap();
+            drop(sender);
+            assert!(read_environment(reader, Instant::now() + TIMEOUT).is_err());
+        }
+    }
+
+    #[test]
+    fn partial_reads_do_not_extend_the_deadline() {
+        let (mut sender, reader) = UnixStream::pair().unwrap();
+        sender.write_all(&8u32.to_le_bytes()).unwrap();
+        sender.write_all(b"A=1\0").unwrap();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let writer = std::thread::spawn(move || {
+            for byte in b"B=2\0" {
+                std::thread::sleep(Duration::from_millis(8));
+                if sender.write_all(&[*byte]).is_err() {
+                    break;
+                }
+            }
+        });
+        let error = read_environment(reader, deadline).unwrap_err();
+        writer.join().unwrap();
+        assert!(error.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn oversized_environment_fails_before_launch() {
+        let vars = [("LARGE".into(), "x".repeat(MAX_SIZE).into())];
+        let result: Result<()> = send(vars.into_iter(), |_| panic!("launched a pane"));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "oversized launch environment"
+        );
     }
 }

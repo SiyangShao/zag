@@ -2,9 +2,23 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        Self(nix::unistd::mkdtemp("/tmp/zag-pane-env-XXXXXX").unwrap())
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 fn executable(path: &Path, script: &str) {
     fs::write(path, script).unwrap();
@@ -13,19 +27,15 @@ fn executable(path: &Path, script: &str) {
 
 #[test]
 fn up_passes_only_selected_exports_and_keeps_them_out_of_args() {
-    run_pane("defaults", None);
-    run_pane(
-        "custom",
-        Some(
-            "pass_env = ['PATH','EDITOR','VISUAL','CUSTOM','TERM','ZELLIJ_PANE_ID','GIT_INDEX_FILE','CODEX_THREAD_ID']",
-        ),
-    );
+    run_pane(None);
+    run_pane(Some(
+        "pass_env = ['PATH','EDITOR','VISUAL','CUSTOM','TERM','ZELLIJ_PANE_ID','GIT_INDEX_FILE','CODEX_THREAD_ID']",
+    ));
 }
 
-fn run_pane(case: &str, config: Option<&str>) {
-    let dir = std::env::temp_dir().join(format!("zag-pane-env-{case}-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let dir = dir.canonicalize().unwrap();
+fn run_pane(config: Option<&str>) {
+    let tmp = TestDir::new();
+    let dir = tmp.0.canonicalize().unwrap();
     let repo = dir.join("repo");
     assert!(
         Command::new("git")
@@ -57,7 +67,7 @@ case "$3 $4" in
         done
         shift
         printf '%s\n' "$@" > "$HOME/args"
-        env -i PATH=/missing ZELLIJ_PANE_ID=42 ZELLIJ_SESSION_NAME=new TERM=pane \
+        env -i PATH=/missing ZELLIJ_PANE_ID=42 ZELLIJ_SESSION_NAME=new TERM=pane XDG_CACHE_HOME=/pane-cache \
             SERVER_ONLY=stale LC_DEMO=stale ZELLIJ_DEMO=stale CODEX_CI=1 CODEX_SESSION_ID=stale LANG=C "$@" </dev/null >"$HOME/log" 2>&1 &
         echo 7 ;;
     "pipe --plugin") echo granted=true ;;
@@ -69,6 +79,7 @@ esac
         &dir.join("agy"),
         r#"#!/bin/sh
 set -eu
+[ "$XDG_CACHE_HOME" = /pane-cache ]
 for key in SERVER_ONLY LC_DEMO ZELLIJ_DEMO XDG_STATE_HOME XDG_DATA_HOME GIT_INDEX_FILE CLAUDECODE CODEX_CI CODEX_SESSION_ID CODEX_THREAD_ID NO_COLOR UNLISTED_TOKEN; do
     if printenv "$key" >/dev/null; then echo "unexpected variable $key"; exit 1; fi
 done
@@ -134,12 +145,12 @@ mv "$HOME/result.tmp" "$HOME/result"
             repo.join("relative-codex").to_str().unwrap()
         ]
     );
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn worker_launch_failure_allows_retry_with_the_same_name() {
-    let dir = nix::unistd::mkdtemp("/tmp/zag-launch-test-XXXXXX").unwrap();
+    let tmp = TestDir::new();
+    let dir = tmp.0.canonicalize().unwrap();
     let repo = dir.join("repo");
     fs::create_dir(&repo).unwrap();
     let command = |program: &str| {
@@ -204,5 +215,4 @@ esac
                 .success()
         );
     }
-    fs::remove_dir_all(dir).unwrap();
 }
