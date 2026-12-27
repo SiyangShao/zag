@@ -1,6 +1,6 @@
 //! Confirmation prompts in agent panes: show a pane's screen, approve a prompt once, or cancel it.
 //!
-//! zag only ever presses `1` (in claude and agy: "yes, this once") or Esc (cancel). The other
+//! zag only ever presses `1` (in codex, agy and claude: "yes, this once") or Esc (cancel). The other
 //! options widen the agent's permissions for later, some of them in the user's global settings;
 //! zag never picks them.
 
@@ -15,6 +15,12 @@ const SETTLE: Duration = Duration::from_millis(1500);
 /// A prompt is the live one only if it sits at the bottom of the screen: at most this many
 /// non-empty lines below its first option (the other options, wrapped, and the footer).
 const MAX_TAIL: usize = 15;
+
+/// The codex questions whose option 1 is known to be a plain one-time yes.
+const CODEX_QUESTIONS: [&str; 2] = [
+    "Would you like to run the following command?",
+    "Would you like to make the following edits?",
+];
 
 /// Screen text without trailing blanks on each line, runs of blank lines squeezed to one, no
 /// blank lines at either end, and full-width rules (lines of only `─`, `╌` or `━`) cut to a few
@@ -49,7 +55,8 @@ pub fn clean(screen: &str) -> String {
 /// A confirmation prompt found on a screen.
 #[derive(Debug, PartialEq)]
 pub struct Prompt {
-    /// What it asks to confirm: the lines between its top border (or header) and the question.
+    /// What it asks to confirm: the lines between its top border (or header) and the question; for
+    /// codex, between the question and the options.
     pub body: String,
     /// The question line, e.g. "Do you want to proceed?".
     pub question: String,
@@ -61,11 +68,11 @@ impl Prompt {
     }
 }
 
-/// `❯ 1. Yes` / `> 1. Yes, run command` -> (1, "Yes, run command").
+/// `❯ 1. Yes` / `› 1. Yes, proceed (y)` / `> 1. Yes, run command` -> (1, "Yes, run command").
 fn option(line: &str) -> Option<(u32, &str)> {
     let s = line.trim();
     let s = s
-        .strip_prefix('❯')
+        .strip_prefix(['❯', '›'])
         .or_else(|| s.strip_prefix('>'))
         .unwrap_or(s)
         .trim_start();
@@ -79,18 +86,19 @@ fn is_rule(line: &str) -> bool {
     t.chars().count() >= 10 && t.chars().all(|c| c == '─')
 }
 
-/// The live confirmation prompt on `screen` for an agent of kind `agent` (claude / agy), or why
+/// The live confirmation prompt on `screen` for an agent of kind `agent` (codex / agy / claude), or why
 /// there is none that zag may answer.
 pub fn find_prompt(screen: &str, agent: &str) -> Result<Prompt, String> {
     let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
     let yes = |l: &&str| match option(l) {
         Some((1, text)) => match agent {
             "claude" => text == "Yes",
+            "codex" => text == "Yes, proceed (y)",
             _ => text == "Yes" || text.starts_with("Yes,") || text.starts_with("Yes "),
         },
         _ => false,
     };
-    if !matches!(agent, "claude" | "agy") {
+    if !crate::config::AGENTS.contains(&agent) {
         return Err(format!(
             "zag does not know the confirmation prompts of {agent:?}"
         ));
@@ -114,6 +122,22 @@ pub fn find_prompt(screen: &str, agent: &str) -> Result<Prompt, String> {
         return Err(format!(
             "the {agent} prompt on the screen has no option 2; not a confirmation prompt zag knows"
         ));
+    }
+    if agent == "codex" {
+        // Never match an older prompt above a new, unsupported first option.
+        if tail
+            .iter()
+            .any(|line| option(line).is_some_and(|(n, _)| n == 1))
+            || tail.last().map(|s| s.trim()) != Some("Press enter to confirm or esc to cancel")
+            || tail
+                .iter()
+                .filter(|line| line.contains("esc to cancel"))
+                .count()
+                != 1
+        {
+            return Err("cannot identify the active Codex options".into());
+        }
+        return codex_prompt(&lines[..o1]);
     }
     let Some(q) = o1
         .checked_sub(1)
@@ -167,6 +191,55 @@ pub fn find_prompt(screen: &str, agent: &str) -> Result<Prompt, String> {
     Ok(Prompt {
         body: clean(&lines[start + 1..q].join("\n")),
         question: question.to_string(),
+    })
+}
+
+/// codex asks first, then shows what it asks about, then the options; `above` is the screen above
+/// option 1. The question must be there exactly once: with a second one (a command that prints it,
+/// say) zag could not tell where the prompt starts, and might show only the end of a command.
+fn codex_prompt(above: &[&str]) -> Result<Prompt, String> {
+    let mut asked = above
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| CODEX_QUESTIONS.contains(&l.trim()));
+    let (Some((q, question)), None) = (asked.next(), asked.next()) else {
+        return Err(
+            "cannot tell where the codex prompt starts on the screen (no question zag knows, or several)"
+                .into(),
+        );
+    };
+    // The reason often repeats the command, and may be identical across prompts.
+    // Only the action itself is suitable for matching an approval fragment.
+    let marker = if question.trim() == CODEX_QUESTIONS[0] {
+        "$ "
+    } else {
+        "Destination: "
+    };
+    let mut actions = above[q + 1..]
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim_start().starts_with(marker));
+    let (Some((start, _)), None) = (actions.next(), actions.next()) else {
+        return Err("cannot identify a unique Codex command or edit destination".into());
+    };
+    let action = &above[q + 1 + start..];
+    // A live action is the last contiguous block before the numbered options.
+    // A previous command in the transcript must not authorize a different dialog.
+    let end = action
+        .iter()
+        .position(|l| l.trim().is_empty())
+        .unwrap_or(action.len());
+    if action[end..].iter().any(|l| !l.trim().is_empty())
+        || action[1..end].iter().any(|l| {
+            let line = l.trim();
+            line.starts_with(['›', '•']) || line.ends_with('?') || option(line).is_some()
+        })
+    {
+        return Err("ambiguous text between the Codex action and its options".into());
+    }
+    Ok(Prompt {
+        body: clean(&action[..end].join("\n")),
+        question: question.trim().to_string(),
     })
 }
 
@@ -318,6 +391,9 @@ mod tests {
     const CLAUDE_BASH: &str = include_str!("testdata/claude-bash.txt");
     const CLAUDE_WRITE: &str = include_str!("testdata/claude-write.txt");
     const CLAUDE_LONG: &str = include_str!("testdata/claude-long.txt");
+    const CODEX_RUN: &str = include_str!("testdata/codex-run.txt");
+    const CODEX_EDIT: &str = include_str!("testdata/codex-edit.txt");
+    const CODEX_LONG: &str = include_str!("testdata/codex-long.txt");
     const AGY_RUN: &str = include_str!("testdata/agy-run.txt");
     /// A worker started by `zag _run` (`claude -n w1`: its name sits in the bottom border).
     const CLAUDE_WORKER: &str = include_str!("testdata/claude-worker.txt");
@@ -366,6 +442,7 @@ mod tests {
                 .contains("too short")
         );
         // An agent zag knows no prompts of.
+        assert!(find_prompt(CLAUDE_BASH, "other").is_err());
         assert!(find_prompt(CLAUDE_BASH, "codex").is_err());
     }
 
@@ -388,6 +465,61 @@ mod tests {
             check(CLAUDE_WORKER, "claude", "ls -l x").unwrap().question,
             "Do you want to proceed?"
         );
+    }
+
+    #[test]
+    fn codex() {
+        let p = check(CODEX_RUN, "codex", "$ touch zz-probe.txt").unwrap();
+        assert_eq!(p.question, "Would you like to run the following command?");
+        assert!(!p.body.contains("Reason: "), "{}", p.body);
+        let changed = CODEX_RUN.replace("$ touch zz-probe.txt", "$ echo other");
+        assert!(check(&changed, "codex", "touch zz-probe.txt").is_err());
+        assert!(check(CODEX_EDIT, "codex", "Apply proposed file edits").is_err());
+        assert!(find_prompt(&CODEX_RUN.replace("$ touch", "touch"), "codex").is_err());
+        let stale = CODEX_RUN.replace("› 1.", "  Allow a different operation?\n\n› 1.");
+        assert!(check(&stale, "codex", "touch zz-probe.txt").is_err());
+        let newer = CODEX_EDIT[CODEX_EDIT.find(CODEX_QUESTIONS[1]).unwrap()..]
+            .replace("Yes, proceed (y)", "Yes, and always (y)");
+        assert!(
+            check(
+                &format!("{CODEX_RUN}\n{newer}"),
+                "codex",
+                "touch zz-probe.txt"
+            )
+            .is_err()
+        );
+        // The transcript above and the options are not the prompt.
+        assert!(check(CODEX_RUN, "codex", "Nothing else").is_err());
+        assert!(check(CODEX_RUN, "codex", "don't ask again").is_err());
+        let p = check(CODEX_EDIT, "codex", "repo.wt/w1/notes.txt").unwrap();
+        assert_eq!(p.question, "Would you like to make the following edits?");
+        // Wrapped mid-word.
+        assert!(check(CODEX_LONG, "codex", "mmmmmmmmmm-nnnnnnnnnn > long.txt").is_ok());
+        assert!(find_prompt(CODEX_RUN, "claude").is_err());
+        // Another first option, another question, or the question twice: not zag's to answer.
+        for (from, to) in [
+            ("1. Yes, proceed (y)", "1. Yes, and always (y)"),
+            (
+                "Would you like to run the following command?",
+                "Would you like fries?",
+            ),
+            (
+                "  $ touch",
+                "  Would you like to run the following command?\n  $ touch",
+            ),
+        ] {
+            assert!(CODEX_RUN.contains(from));
+            assert!(
+                find_prompt(&CODEX_RUN.replace(from, to), "codex").is_err(),
+                "{to}"
+            );
+        }
+        // Answered: gone from the bottom of the screen.
+        let stale = format!("{CODEX_RUN}\n{}", "output\n".repeat(20));
+        assert!(find_prompt(&stale, "codex").is_err());
+        // The folder trust dialog is the user's.
+        let trust = "  Trust this folder? Continue only if you trust these files.\n\n› 1. Trust and continue\n  2. Back to Agent Command Center\n\n  enter continue · esc back · ^c quit\n";
+        assert!(find_prompt(trust, "codex").is_err());
     }
 
     #[test]

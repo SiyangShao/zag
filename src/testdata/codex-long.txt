@@ -1,0 +1,48 @@
+
+  >_ OpenAI Codex (v0.180.0)
+     /work/repo.wt/w1
+
+
+› Run this exact command with the shell tool, requesting escalation since the sandbox is read-only, nothing else: echo aaaaaaaaaa-bbbbbbbbbb-
+  cccccccccc-dddddddddd-eeeeeeeeee-ffffffffff-gggggggggg-hhhhhhhhhh-iiiiiiiiii-jjjjjjjjjj-kkkkkkkkkk-llllllllll-mmmmmmmmmm-nnnnnnnnnn > long.txt
+
+
+• I’ll request escalation for the exact command.
+
+    ▸ Running echo aaaaaaaaaa-bbbbbbbbbb-cccccccccc-dddddddddd-eeeeeeeeee-ffffffffff-gggggggggg-hhhhhhhhhh-iiiiiiiiii-jjjjjjjjjj-kkkkkkkkkk-llllllllll
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Allow the exact command to write long.txt outside the read-only sandbox?
+
+  $ echo
+  aaaaaaaaaa-bbbbbbbbbb-cccccccccc-dddddddddd-eeeeeeeeee-ffffffffff-gggggggggg-hhhhhhhhhh-iiiiiiiiii-jjjjjjjjjj-kkkkkkkkkk-llllllllll-mmmmmmmmmm-nnn
+  nnnnnnn > long.txt
+
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with `echo aaaaaaaaaa-bbbbbbbbbb-cccccccccc-dddddddddd-eeeeeeeeee-ffffffffff-gggggggggg-
+     hhhhhhhhhh-iiiiiiiiii-jjjjjjjjjj-kkkkkkkkkk-llllllllll-mmmmmmmmmm-nnnnnnnnnn > long.txt` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
