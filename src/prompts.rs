@@ -26,6 +26,22 @@ fn code_review(agent: &str) -> String {
     CODE_REVIEW.replace("{sign}", signature(agent))
 }
 
+/// Match Codex's native trailer so enabling account attribution won't add a second one.
+fn commit_attribution(agent: &str) -> &'static str {
+    if agent != "codex" {
+        return "";
+    }
+    r#"
+## Git 提交署名
+
+当你获准创建或修改 Git 提交时，包括提交整合后的 worker 改动，保留已有的其他 trailer，在提交信息末尾加入以下一行。正文和 trailer 区之间空一行，同一署名只保留一次。
+
+    Co-authored-by: Codex <noreply@openai.com>
+
+本规则不授权提交。不要仅为补署名而改写历史。用户、仓库或工作区有明确的署名要求时遵从其要求。
+"#
+}
+
 /// Only the boss dispatches. The profile table supplies the actual model names and roles.
 fn swarm(zag: &str, cfg: &Config) -> String {
     let mut roles = String::new();
@@ -125,6 +141,7 @@ pub fn boss(zag: &str, agent: &str, cfg: Result<&Config, String>) -> String {
     let swarm = cfg.as_ref().map(|c| swarm(zag, c)).unwrap_or_default();
     let profiles = profiles(zag, cfg);
     let code_review = code_review(agent);
+    let attribution = commit_attribution(agent);
     let sandbox = match agent {
         "codex" => {
             "\n在 codex 默认沙箱中，访问 zellij、状态目录或相邻 worktree 的 `zag` 命令需要设置 `sandbox_permissions: \"require_escalated\"`（附上简短理由）。遵守当前会话实际权限策略，不允许提权时不要请求。只读本地配置的 `zag profiles` 不需要访问 zellij。\n"
@@ -168,13 +185,14 @@ pub fn boss(zag: &str, agent: &str, cfg: Result<&Config, String>) -> String {
 - `worker X 卡在确认框（…）`：它在等人回答权限确认框，怎么处理见下面“确认框”；确认框消失后，还没投递的这条会被撤回。
 - `worker X 报错了：…` / `worker X 的 pane 已退出或被关闭`：worker 出错，或进程已不在。
 - `来自 X 的消息：…`：某个 agent 用 `zag send` 发给你的。
-{profiles}{approvals}{code_review}
+{profiles}{approvals}{attribution}{code_review}
 "#
     )
 }
 
 pub fn worker(name: &str, boss: &str, worktree: &str, branch: &str, agent: &str) -> String {
     let code_review = code_review(agent);
+    let attribution = commit_attribution(agent);
     format!(
         r#"# zag 工作台：你是 worker `{name}`
 
@@ -198,7 +216,7 @@ boss 看不到你的对话和命令输出，只看 diff 和报告文件 `{worktr
 - 后面是详情。改了什么 boss 能从 diff 里看到；看不到的（怎么验证的、结果如何、没做完的、问题本身）只有写在这里它才知道。boss 可能在任务里对内容另有要求。
 
 boss 的回复会以 ``[zag] 来自 `{boss}` 的消息：`` 开头，作为新输入出现在这里。
-{code_review}
+{attribution}{code_review}
 "#
     )
 }
@@ -206,6 +224,30 @@ boss 的回复会以 ``[zag] 来自 `{boss}` 的消息：`` 开头，作为新�
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_codex_gets_the_native_commit_trailer_once() {
+        let cfg = Config::from_layers(&[("built-in".into(), Some(crate::config::DEFAULT.into()))])
+            .unwrap();
+        for agent in AGENTS {
+            for prompt in [
+                boss("zag", agent, Ok(&cfg)),
+                worker("w", "boss", "/wt", "zag/w", agent),
+            ] {
+                let trailers: Vec<_> = prompt
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| line.to_ascii_lowercase().starts_with("co-authored-by:"))
+                    .collect();
+                if agent == "codex" {
+                    assert_eq!(trailers, ["Co-authored-by: Codex <noreply@openai.com>"]);
+                    assert!(prompt.contains("本规则不授权提交"));
+                } else {
+                    assert!(trailers.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn swarm_is_proactive_and_boss_only() {
