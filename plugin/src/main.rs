@@ -9,8 +9,8 @@
 //! regular plugin instance belongs to the client that was attached when it loaded, and zellij
 //! drops it when that client detaches, losing every queued message and the worker states it
 //! needs to notice a stop. A shared instance lives until its last slot is closed, so detaching
-//! and re-attaching keeps it; while no client is attached zellij sends it no pane updates, and it
-//! catches up on the first update after a client attaches.
+//! and re-attaching keeps it. A plugin started before the first attach may only receive the
+//! initial pane list, so fresh registrations also have a direct status lookup as a fallback.
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,7 +55,11 @@ struct Blocked {
 #[derive(Default)]
 struct State {
     granted: Option<bool>,
-    have_panes: bool,
+    last_manifest: Option<u128>,
+    /// A failed direct lookup suspends input without losing the previous transition.
+    unavailable: BTreeSet<u32>,
+    /// Root record timestamp, for turns completed between two samples.
+    updated: BTreeMap<u32, u64>,
     /// pane id -> lowercase program state ("-" when the program reports none)
     status: BTreeMap<u32, String>,
     agents: BTreeMap<u32, Agent>,
@@ -171,6 +175,9 @@ impl State {
         self.fresh.remove(&id);
         self.worked.remove(&id);
         self.turn_start.remove(&id);
+        self.unavailable.remove(&id);
+        self.updated.remove(&id);
+        self.status.remove(&id);
         self.dead.insert(id);
     }
 
@@ -183,7 +190,8 @@ impl State {
             if self.dead.contains(&id)
                 || self.agents.contains_key(&id)
                 || self.by_name(&a.name).is_some()
-                || (self.have_panes && !self.status.contains_key(&id))
+                || (!self.status.contains_key(&id) && (self.granted != Some(true)
+                    || get_pane_info(PaneId::Terminal(id)).is_none_or(|p| p.exited)))
             {
                 return Ok(());
             }
@@ -221,16 +229,51 @@ impl State {
     fn tell_boss(&mut self, worker: u32, text: String) {
         let Some(boss) = self.agents.get(&worker).and_then(|a| self.boss_id(a)) else { return };
         if !self.dead.contains(&boss)
-            && (!self.have_panes || self.status.contains_key(&boss) || self.agents.contains_key(&boss))
+            && (self.last_manifest.is_none() || self.status.contains_key(&boss) || self.agents.contains_key(&boss))
         {
             self.enqueue(boss, text);
         }
     }
 
-    fn on_panes(&mut self, manifest: PaneManifest) {
-        self.have_panes = true;
+    fn state(&self, id: u32) -> &str {
+        if self.unavailable.contains(&id) {
+            return "-";
+        }
+        self.status.get(&id).map(String::as_str).unwrap_or("-")
+    }
+
+    // Check again immediately before each input, especially the delayed Enter.
+    fn accepts_input(&self, id: u32) -> bool {
+        self.granted == Some(true) && self.agents.contains_key(&id)
+            && matches!(self.state(id), "idle" | "done" | "error")
+            && get_pane_info(PaneId::Terminal(id)).is_some_and(|p| {
+                !p.exited && p.program_status.iter().find(|r| r.is_root())
+                    .and_then(|r| r.state.as_ref()).is_some_and(|s| matches!(s.as_str(), "idle" | "done" | "error"))
+            })
+    }
+
+    // A shared plugin can miss updates before attach or after a client disconnects.
+    fn refresh(&mut self, force: bool) {
+        let recent = self.last_manifest.is_some_and(|t| now_ms().saturating_sub(t) < 3000);
+        if (!force && recent && self.fresh.is_empty() && self.unavailable.is_empty())
+            || self.granted != Some(true) || self.agents.is_empty() {
+            return;
+        }
+        let mut panes = Vec::new();
+        self.unavailable.clear();
+        for &id in self.agents.keys() {
+            if let Some(p) = get_pane_info(PaneId::Terminal(id)) {
+                panes.push(p);
+            } else {
+                self.unavailable.insert(id);
+            }
+        }
+        self.on_panes(panes.into_iter());
+    }
+
+    fn on_panes(&mut self, panes: impl Iterator<Item = PaneInfo>) {
         let mut seen = BTreeMap::new();
-        for p in manifest.panes.values().flatten().filter(|p| !p.is_plugin) {
+        for p in panes.filter(|p| !p.is_plugin) {
             let root = p.program_status.iter().find(|r| r.is_root());
             let state = root
                 .and_then(|r| r.state.as_ref())
@@ -243,7 +286,7 @@ impl State {
                     format!("{kind} {text}").trim().to_string()
                 })
                 .unwrap_or_default();
-            seen.insert(p.id, (state, detail, p.exited));
+            seen.insert(p.id, (state, detail, p.exited, root.map_or(0, |r| r.updated_ms)));
         }
 
         let ids: Vec<u32> = self.agents.keys().copied().collect();
@@ -251,16 +294,20 @@ impl State {
             let is_worker = self.agents.get(&id).is_some_and(|a| a.role == "worker");
             let name = self.label(id);
             match seen.get(&id) {
-                None | Some((_, _, true)) => {
+                None if self.unavailable.contains(&id) => continue,
+                None | Some((_, _, true, _)) => {
                     if is_worker {
                         self.tell_boss(id, format!("[zag] worker `{name}` 的 pane 已退出或被关闭。"));
                     }
                     self.forget_pane(id);
                 }
-                Some((state, detail, false)) => {
+                Some((state, detail, false, updated)) => {
                     let prev = self.status.get(&id).cloned().unwrap_or_else(|| "-".into());
                     let was_fresh = state != "-" && self.fresh.remove(&id);
-                    if state == &prev {
+                    let newer = self.updated.insert(id, *updated).is_some_and(|t| *updated > t);
+                    let fast_done = state == "done" && newer && self.delivered.contains_key(&id)
+                        && !self.pending_enter.iter().any(|(p, _)| *p == id);
+                    if state == &prev && !fast_done {
                         if is_worker && state == "blocked" {
                             let b = self.blocked.entry(id).or_insert_with(|| Blocked {
                                 since: now_ms(),
@@ -286,11 +333,12 @@ impl State {
                         }
                     }
                     let stopped = match state.as_str() {
-                        "done" => matches!(prev.as_str(), "working" | "blocked") || was_fresh,
+                        "done" => matches!(prev.as_str(), "working" | "blocked") || was_fresh || fast_done,
                         "idle" => prev == "working" || (prev == "blocked" && (self.worked.contains(&id) || notified_blocked)),
                         _ => false,
                     };
                     if is_worker && stopped {
+                        self.delivered.remove(&id);
                         self.worked.remove(&id);
                         let report = self
                             .agents
@@ -325,10 +373,9 @@ impl State {
                 }
             }
         }
-        self.status = seen
-            .into_iter()
-            .filter_map(|(id, (state, _, exited))| (!exited).then_some((id, state)))
-            .collect();
+        self.status.retain(|id, _| self.unavailable.contains(id));
+        self.status.extend(seen.into_iter()
+            .filter_map(|(id, (state, _, exited, _))| (!exited).then_some((id, state))));
         self.queue.retain(|id, _| self.status.contains_key(id) || self.agents.contains_key(id));
         self.flush_blocked();
         self.deliver();
@@ -336,7 +383,7 @@ impl State {
 
     /// Type queued messages into panes that are idle and not just typed into.
     fn deliver(&mut self) {
-        if self.granted == Some(false) {
+        if self.granted != Some(true) {
             return;
         }
         let now = now_ms();
@@ -345,9 +392,9 @@ impl State {
             .iter()
             .filter(|(_, q)| !q.is_empty())
             .map(|(id, _)| *id)
-            .filter(|id| matches!(self.status.get(id).map(String::as_str), Some("idle" | "done" | "error")))
             .filter(|id| !self.pending_enter.iter().any(|(p, _)| p == id))
             .filter(|id| self.delivered.get(id).is_none_or(|t| now.saturating_sub(*t) > AWAIT_MS))
+            .filter(|id| self.accepts_input(*id))
             .collect();
         for id in ready {
             let mut text = self.queue.remove(&id).unwrap_or_default().join("\n\n");
@@ -373,8 +420,11 @@ impl State {
             .drain(..)
             .partition(|(_, t)| now.saturating_sub(*t) >= (ENTER_DELAY_S * 1000.0) as u128 - 50);
         for (id, _) in due {
-            if !self.dead.contains(&id) && (!self.have_panes || self.status.contains_key(&id)) {
+            if self.accepts_input(id) {
                 write_to_pane_id(b"\r".to_vec(), PaneId::Terminal(id));
+            } else {
+                self.delivered.remove(&id);
+                self.tell_boss(id, format!("[zag] worker `{}` 粘贴后状态已变化或未知，已取消回车，请检查窗格。", self.label(id)));
             }
         }
         self.pending_enter = wait;
@@ -389,7 +439,7 @@ impl State {
                 a.name,
                 a.role,
                 id,
-                self.status.get(id).map(String::as_str).unwrap_or("-"),
+                self.state(*id),
                 a.profile.as_deref().unwrap_or("-"),
                 self.queue.get(id).map_or(0, Vec::len),
                 if boss.is_empty() { String::new() } else { format!("boss={boss}") }
@@ -399,6 +449,9 @@ impl State {
     }
 
     fn handle(&mut self, name: &str, payload: &str) -> Result<String, String> {
+        if matches!(name, "send" | "ls" | "status") {
+            self.refresh(true);
+        }
         let bad = |e: serde_json::Error| e.to_string();
         match name {
             "ping" => Ok(match self.granted {
@@ -429,11 +482,11 @@ impl State {
                 let from = pane_num(&m.from).map(|f| self.label(f)).unwrap_or(m.from);
                 self.enqueue(to, format!("[zag] 来自 `{from}` 的消息：\n{}", m.body));
                 self.deliver();
-                let state = self.status.get(&to).cloned().unwrap_or_else(|| "-".into());
+                let state = self.state(to);
                 Ok(if self.queue.get(&to).is_some_and(|q| !q.is_empty()) {
                     format!("queued for {} (it is {state}); delivered when it is idle", m.to)
                 } else {
-                    format!("delivered to {}", m.to)
+                    format!("pasted to {} (submission pending)", m.to)
                 })
             }
             "ls" => Ok(self.ls()),
@@ -441,7 +494,7 @@ impl State {
             "status" => {
                 let name = payload.trim();
                 let id = self.by_name(name).ok_or_else(|| format!("no agent named {name:?}"))?;
-                Ok(format!("terminal_{id} {}", self.status.get(&id).map(String::as_str).unwrap_or("-")))
+                Ok(format!("terminal_{id} {}", self.state(id)))
             }
             other => Err(format!("unknown command {other}")),
         }
@@ -476,7 +529,7 @@ impl ZellijSharedPlugin for State {
             PermissionType::ReadCliPipes,
             PermissionType::WriteToStdin,
         ]);
-        subscribe(&[EventType::PaneUpdate, EventType::PermissionRequestResult, EventType::Timer]);
+        subscribe(&[EventType::PaneUpdate, EventType::PaneClosed, EventType::PermissionRequestResult, EventType::Timer]);
     }
 
     fn update(&mut self, event: Event, _context: EventContext) -> RenderResponse {
@@ -492,13 +545,21 @@ impl ZellijSharedPlugin for State {
                 RenderResponse::All
             }
             Event::PaneUpdate(manifest) => {
-                self.on_panes(manifest);
+                self.last_manifest = Some(now_ms());
+                self.unavailable.clear();
+                self.on_panes(manifest.panes.into_values().flatten());
+                RenderResponse::Nothing
+            }
+            Event::PaneClosed(PaneId::Terminal(id)) if self.agents.contains_key(&id) => {
+                self.tell_boss(id, format!("[zag] worker `{}` 的 pane 已退出或被关闭。", self.label(id)));
+                self.forget_pane(id);
                 RenderResponse::Nothing
             }
             Event::Timer(_) => {
                 self.timers = self.timers.saturating_sub(1);
                 self.enter_armed = false;
                 self.flush_enters();
+                self.refresh(false);
                 self.flush_blocked();
                 self.deliver();
                 self.arm_enter();
