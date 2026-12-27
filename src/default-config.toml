@@ -13,6 +13,10 @@
 boss = "opus"        # profile the boss runs with
 worker = "helium"    # profile for `zag new` without -p
 
+# Shell variables to forward to new bosses and workers. List exact names, never values.
+# A later layer replaces the list. Keep PATH and the editors when adding your own names.
+pass_env = ["PATH", "EDITOR", "VISUAL"]
+
 # Who answers a worker's permission prompt ("Do you want to proceed?") when its CLI asks:
 #   "boss": the boss looks at it and approves once, denies, or hands it to you;
 #   "user": only you; the boss acts on a prompt only when you ask it to.

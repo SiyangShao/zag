@@ -1,5 +1,6 @@
 mod approve;
 mod config;
+mod env_wire;
 mod flow;
 mod plugin;
 mod prompts;
@@ -127,6 +128,12 @@ enum Cmd {
     },
     /// Print this pane's identity.
     Whoami,
+    #[command(name = "_env", hide = true)]
+    Inherit {
+        socket: String,
+        #[arg(last = true, required = true)]
+        args: Vec<String>,
+    },
     #[command(name = "_run", hide = true)]
     Run {
         name: String,
@@ -152,8 +159,9 @@ fn main() -> Result<()> {
         Cmd::Up(UpArgs { opts, no_focus }) => {
             let cfg = config::Config::load(&std::env::current_dir()?)?;
             let profile = cfg.resolve(&cfg.boss, &opts.overrides())?;
-            flow::up(no_focus, &profile)
+            flow::up(no_focus, &profile, &cfg.pass_env)
         }
+        Cmd::Inherit { socket, args } => flow::inherit(&socket, args),
         Cmd::Run {
             name,
             profile,
@@ -231,7 +239,9 @@ fn run(cmd: Cmd, store: &Store, session: &str, me: &str) -> Result<()> {
         Cmd::Deny { name, message } => {
             approve::deny(store, session, me, &name, message.as_deref())?
         }
-        Cmd::Up(_) | Cmd::Run { .. } | Cmd::Profiles | Cmd::Config { .. } => unreachable!(),
+        Cmd::Up(_) | Cmd::Inherit { .. } | Cmd::Run { .. } | Cmd::Profiles | Cmd::Config { .. } => {
+            unreachable!()
+        }
     }
     Ok(())
 }

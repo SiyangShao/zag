@@ -2,7 +2,7 @@
 
 use crate::config::{Config, Profile};
 use crate::store::Store;
-use crate::{plugin, prompts, zellij};
+use crate::{env_wire, plugin, prompts, zellij};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -19,16 +19,149 @@ pub fn zag_bin() -> String {
         .unwrap_or_else(|_| "zag".into())
 }
 
-/// Commands zellij spawns get the zellij server's environment, whose PATH may be much thinner than
-/// ours (e.g. no ~/.cargo/bin). Every pane zag starts runs `env PATH=<ours> zag ...`.
-fn via_zag(args: &[&str]) -> Vec<String> {
-    let mut v = vec![
-        "env".to_string(),
-        format!("PATH={}", std::env::var("PATH").unwrap_or_default()),
-        zag_bin(),
+/// Zellij launches commands in the server's environment. Keep the caller's environment
+/// out of pane command lines and saved layouts, which can be visible to other processes.
+fn via_zag<T>(
+    name: &str,
+    args: &[&str],
+    pass_env: &[String],
+    launch: impl FnOnce(&[String]) -> Result<T>,
+) -> Result<T> {
+    // The CLI and the pane need to agree on the config, state and plugin directories.
+    let paths = [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "CODEX_HOME",
     ];
-    v.extend(args.iter().map(|s| s.to_string()));
-    v
+    let vars = paths
+        .into_iter()
+        .chain(
+            pass_env
+                .iter()
+                .map(String::as_str)
+                .filter(|k| !paths.contains(k)),
+        )
+        .filter_map(|key| std::env::var_os(key).map(|value| (key, value)))
+        .filter(|(key, value)| {
+            !key.starts_with("XDG_") || !paths.contains(key) || Path::new(value).is_absolute()
+        })
+        .map(|(key, value)| {
+            let value = if matches!(key, "CODEX_HOME" | "HOME") && !value.is_empty() {
+                std::path::absolute(value)?.into_os_string()
+            } else {
+                value
+            };
+            Ok((key.into(), value))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    env_wire::send(vars.into_iter(), |socket| {
+        let mut cmd = vec![
+            zag_bin(),
+            "_env".into(),
+            socket.into(),
+            "--".into(),
+            name.into(),
+        ];
+        cmd.extend(args.iter().map(|s| s.to_string()));
+        launch(&cmd)
+    })
+}
+
+fn pane_var(key: &OsStr) -> bool {
+    let key = key.as_bytes();
+    matches!(
+        key,
+        b"ZELLIJ"
+            | b"ZELLIJ_PANE_ID"
+            | b"ZELLIJ_SESSION_NAME"
+            | b"ZELLIJ_SESSION_ID"
+            | b"ZELLIJ_SOCKET_DIR"
+            | b"ZELLIJ_CONFIG_DIR"
+            | b"ZELLIJ_CONFIG_FILE"
+            | b"TERM"
+            | b"COLORTERM"
+            | b"LINES"
+            | b"COLUMNS"
+            | b"SHLVL"
+            | b"_"
+    )
+}
+
+// A newly created server inherited the entire calling shell. Copying that environment
+// wholesale here would bypass pass_env, even though the socket carries only selected keys.
+fn session_var(key: &OsStr) -> bool {
+    pane_var(key)
+        || matches!(
+            key.as_bytes(),
+            b"PATH"
+                | b"USER"
+                | b"LOGNAME"
+                | b"SHELL"
+                | b"LANG"
+                | b"LANGUAGE"
+                | b"LC_ALL"
+                | b"LC_ADDRESS"
+                | b"LC_COLLATE"
+                | b"LC_CTYPE"
+                | b"LC_IDENTIFICATION"
+                | b"LC_MEASUREMENT"
+                | b"LC_MESSAGES"
+                | b"LC_MONETARY"
+                | b"LC_NAME"
+                | b"LC_NUMERIC"
+                | b"LC_PAPER"
+                | b"LC_TELEPHONE"
+                | b"LC_TIME"
+                | b"TZ"
+                | b"TMPDIR"
+                | b"TERMINFO"
+                | b"TERMINFO_DIRS"
+                | b"TERM_PROGRAM"
+                | b"TERM_PROGRAM_VERSION"
+                | b"XDG_RUNTIME_DIR"
+                | b"XDG_SESSION_TYPE"
+                | b"SSH_AUTH_SOCK"
+                | b"DISPLAY"
+                | b"WAYLAND_DISPLAY"
+                | b"XAUTHORITY"
+                | b"DBUS_SESSION_BUS_ADDRESS"
+        )
+}
+
+/// Re-exec before _run opens the store, looks up tools or reads configuration.
+pub fn inherit(socket: &str, args: Vec<String>) -> Result<()> {
+    let caller = env_wire::receive(socket)
+        .context("could not receive the launch environment; open a fresh pane with zag")?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("_run")
+        .args(args)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| session_var(k)))
+        .envs(caller.into_iter().filter(|(k, _)| !pane_var(k)))
+        .env("PWD", std::env::current_dir()?);
+    // The new agent has its own terminal, session and checkout.
+    for key in [
+        "OLDPWD",
+        "TTY",
+        "GPG_TTY",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "CODEX_TOOL_CALL_ID",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(key);
+    }
+    Err(cmd.exec()).context("starting zag in the new pane")
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -70,13 +203,12 @@ fn repo_top() -> Result<(PathBuf, String)> {
 
 /// `zag` with no arguments: open a tab running the boss for the current repo.
 /// It is an ordinary tab (the user's own tab template, bars included); workers get a tab of their own.
-pub fn up(no_focus: bool, profile: &Profile) -> Result<()> {
+pub fn up(no_focus: bool, profile: &Profile, pass_env: &[String]) -> Result<()> {
     let (top, repo) = repo_top()?;
     let top_s = top.display().to_string();
     let tab = format!("zag:{repo}");
     let profile_json = serde_json::to_string(profile)?;
-    let boss_cmd =
-        |name: &str| via_zag(&["_run", name, "--profile", &profile_json, "--role", "boss"]);
+    let boss_args = ["--profile", &profile_json, "--role", "boss"];
 
     if let Some((session, _)) = zellij::me() {
         // One session may hold the bosses of several repos; each needs a name of its own, or the
@@ -94,7 +226,9 @@ pub fn up(no_focus: bool, profile: &Profile) -> Result<()> {
             .with_context(|| {
                 format!("both `boss` and `boss-{repo}` are open in this session (see `zag ls`)")
             })?;
-        zellij::new_tab_cmd(&session, &tab, &top_s, &boss_cmd(&name), no_focus)?;
+        via_zag(&name, &boss_args, pass_env, |cmd| {
+            zellij::new_tab_cmd(&session, &tab, &top_s, cmd, no_focus)
+        })?;
         println!("opened tab {tab}: {name} {}", profile.label());
         return Ok(());
     }
@@ -110,14 +244,21 @@ pub fn up(no_focus: bool, profile: &Profile) -> Result<()> {
         })
         .unwrap_or(false);
     if !exists {
-        let ok = Command::new("zellij")
-            .args(["attach", "--create-background", &session])
-            .status()?
-            .success();
-        if !ok {
-            bail!("could not create zellij session {session}");
-        }
-        zellij::new_tab_cmd(&session, &tab, &top_s, &boss_cmd("boss"), false)?;
+        // A detached server can defer a new tab until a client attaches. Start
+        // the boss as the initial command so the handoff can finish before exec.
+        via_zag("boss", &boss_args, pass_env, |cmd| {
+            let ok = Command::new("zellij")
+                .current_dir(&top)
+                .args(["attach", "--create-background", &session, "--"])
+                .args(cmd)
+                .status()?
+                .success();
+            if !ok {
+                bail!("could not create zellij session {session}");
+            }
+            Ok(())
+        })?;
+        let _ = zellij::rename_initial_tab(&session, &tab);
     }
     Err(Command::new("zellij").args(["attach", &session]).exec()).context("attaching to zellij")
 }
@@ -330,9 +471,25 @@ pub fn new(
         .join(format!("{repo}.wt"))
         .join(name);
     let wt_s = wt.display().to_string();
-    let base_sha = git(&top, &["rev-parse", base])?;
+    let base_sha = git(
+        &top,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ],
+    )?;
     let branch = format!("zag/{name}");
     let cfg = Config::load(&top)?;
+    let profile_json = serde_json::to_string(profile)?;
+    let sibling = store
+        .panes()?
+        .into_iter()
+        .find(|(k, r)| {
+            live.contains(k) && r.role.as_deref() == Some("worker") && r.boss.as_deref() == Some(me)
+        })
+        .map(|(k, _)| k);
     git(&top, &["worktree", "add", "-b", &branch, &wt_s, &base_sha])?;
     let seeded = if cfg.clone == "off" {
         String::new()
@@ -345,10 +502,7 @@ pub fn new(
         store.remove_pane(&key)?;
     }
 
-    let profile_json = serde_json::to_string(profile)?;
-    let cmd = via_zag(&[
-        "_run",
-        name,
+    let args = [
         "--profile",
         &profile_json,
         "--role",
@@ -361,18 +515,36 @@ pub fn new(
         &top_s,
         "--",
         prompt,
-    ]);
-    // A live worker of this boss to stack onto, if any.
-    let sibling = store
-        .panes()?
-        .into_iter()
-        .find(|(k, r)| {
-            live.contains(k) && r.role.as_deref() == Some("worker") && r.boss.as_deref() == Some(me)
-        })
-        .map(|(k, _)| k);
-    let key = match sibling {
-        Some(sib) => zellij::new_pane_stacked(session, &sib, name, &wt_s, &cmd)?,
-        None => zellij::new_tab_pane(session, &format!("zag-workers:{repo}"), name, &wt_s, &cmd)?,
+    ];
+    enum Target {
+        Stacked(String),
+        Tab(u64),
+    }
+    let launch = via_zag(name, &args, &cfg.pass_env, |cmd| match sibling {
+        Some(sib) => zellij::new_pane_stacked(session, &sib, name, &wt_s, cmd).map(Target::Stacked),
+        None => zellij::new_tab_cmd(session, &format!("zag-workers:{repo}"), &wt_s, cmd, true)
+            .map(Target::Tab),
+    });
+    // Only a completed environment transfer can start _run. On failure let Git
+    // refuse a dirty checkout, and never delete a branch that advanced.
+    let pane = launch.inspect_err(|_| {
+        if let Err(e) = git(&top, &["worktree", "remove", &wt_s]).and_then(|_| {
+            git(
+                &top,
+                &[
+                    "update-ref",
+                    "-d",
+                    &format!("refs/heads/{branch}"),
+                    &base_sha,
+                ],
+            )
+        }) {
+            eprintln!("zag: could not roll back {wt_s} ({branch}): {e:#}");
+        }
+    })?;
+    let key = match pane {
+        Target::Stacked(key) => key,
+        Target::Tab(tab) => zellij::name_tab_pane(session, tab, name)?,
     };
     println!(
         "{name}: {} worker in {key}, worktree {wt_s}{seeded}",

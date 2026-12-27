@@ -57,6 +57,7 @@ impl Store {
     pub fn open(session: &str) -> Result<Self> {
         let base = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
             .context("no HOME")?;
         let root = base.join("zag").join(session);

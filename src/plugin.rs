@@ -18,6 +18,7 @@ const WASM: &[u8] = include_bytes!(concat!(
 fn path() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .context("no HOME")?;
     let p = base.join("zag").join("zag-plugin.wasm");

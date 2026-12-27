@@ -114,22 +114,22 @@ pub fn new_tab_cmd(
         .context("unexpected new-tab output")
 }
 
-/// A background tab whose only pane runs `cmd`; the pane gets `pane_name`. Returns the pane key.
-pub fn new_tab_pane(
-    session: &str,
-    tab: &str,
-    pane_name: &str,
-    cwd: &str,
-    cmd: &[String],
-) -> Result<String> {
-    let tab_id = new_tab_cmd(session, tab, cwd, cmd, true)?;
+pub fn rename_initial_tab(session: &str, name: &str) -> Result<()> {
+    action(session, &["rename-tab", "--tab-id", "0", name])?;
+    Ok(())
+}
+
+/// Name the worker pane only after its environment handoff has completed.
+pub fn name_tab_pane(session: &str, tab_id: u64, pane_name: &str) -> Result<String> {
     for _ in 0..20 {
         if let Some(p) = list_panes(session)?
             .into_iter()
             .find(|p| p.tab_id == Some(tab_id))
         {
             let key = p.key();
-            action(session, &["rename-pane", "--pane-id", &key, pane_name])?;
+            if let Err(e) = action(session, &["rename-pane", "--pane-id", &key, pane_name]) {
+                eprintln!("zag: warning: could not rename {key}: {e:#}");
+            }
             return Ok(key);
         }
         std::thread::sleep(std::time::Duration::from_millis(150));

@@ -26,6 +26,7 @@ const BUILTIN: &str = "built-in";
 struct RawConfig {
     boss: Option<String>,
     worker: Option<String>,
+    pass_env: Option<Vec<String>>,
     approvals: Option<String>,
     clone: Option<String>,
     clone_exclude: Option<Vec<String>>,
@@ -104,6 +105,8 @@ pub fn signature(agent: &str) -> &'static str {
 pub struct Config {
     pub boss: String,
     pub worker: String,
+    /// Extra shell variables forwarded by name when launching a boss or worker.
+    pub pass_env: Vec<String>,
     /// One of `APPROVALS`.
     pub approvals: String,
     /// One of `CLONE`.
@@ -195,6 +198,7 @@ impl Config {
         let mut c = Config {
             boss: String::new(),
             worker: String::new(),
+            pass_env: vec![],
             approvals: String::new(),
             clone: String::new(),
             clone_exclude: vec![],
@@ -215,6 +219,20 @@ impl Config {
             if let Some(w) = raw.worker {
                 c.worker = w;
                 worker_src = source.clone();
+            }
+            if let Some(names) = raw.pass_env {
+                for name in &names {
+                    if name.is_empty()
+                        || !name.bytes().enumerate().all(|(i, b)| {
+                            b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                        })
+                    {
+                        bail!(
+                            "pass_env in {source}: expected an environment variable name, not a value or pattern"
+                        );
+                    }
+                }
+                c.pass_env = names;
             }
             if let Some(a) = raw.approvals {
                 if !APPROVALS.contains(&a.as_str()) {
@@ -364,6 +382,7 @@ impl Config {
             "boss: {}    worker (default for `zag new`): {}\n",
             self.boss, self.worker
         ));
+        out.push_str(&format!("pass_env: {:?}\n", self.pass_env));
         out.push_str(&format!(
             "approvals (who answers workers' confirmation prompts): {}\n",
             self.approvals
@@ -715,6 +734,21 @@ mod tests {
                 .describe()
                 .contains("clone (CoW-clone gitignored build caches into new worktrees): off")
         );
+    }
+
+    #[test]
+    fn pass_env_layers() {
+        assert_eq!(layers(&[]).unwrap().pass_env, ["PATH", "EDITOR", "VISUAL"]);
+        let cfg = layers(&["pass_env = ['FOO']", "pass_env = ['PATH', 'MY_VAR2']"]).unwrap();
+        assert_eq!(cfg.pass_env, ["PATH", "MY_VAR2"]);
+        assert!(cfg.describe().contains("pass_env: [\"PATH\", \"MY_VAR2\"]"));
+        assert!(layers(&["pass_env = []"]).unwrap().pass_env.is_empty());
+        for invalid in ["", "*", "1FOO", "KEY=secret", "BAD NAME"] {
+            let error = layers(&[&format!("pass_env = ['{invalid}']")])
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("pass_env") && !error.contains("secret"));
+        }
     }
 
     #[test]
