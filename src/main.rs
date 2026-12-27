@@ -2,6 +2,7 @@ mod approve;
 mod config;
 mod env_wire;
 mod flow;
+mod git;
 mod plugin;
 mod prompts;
 mod store;
@@ -137,6 +138,8 @@ enum Cmd {
     #[command(name = "_run", hide = true)]
     Run {
         name: String,
+        #[arg(long)]
+        launch_socket: Option<String>,
         /// The resolved profile, as JSON.
         #[arg(long)]
         profile: String,
@@ -164,6 +167,7 @@ fn main() -> Result<()> {
         Cmd::Inherit { socket, args } => flow::inherit(&socket, args),
         Cmd::Run {
             name,
+            launch_socket,
             profile,
             role,
             boss,
@@ -174,6 +178,7 @@ fn main() -> Result<()> {
             let profile = serde_json::from_str(&profile).context("_run --profile")?;
             flow::run_agent(flow::RunArgs {
                 name,
+                launch_socket,
                 profile,
                 role,
                 boss,

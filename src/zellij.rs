@@ -25,9 +25,20 @@ pub struct Pane {
     pub exited: bool,
     #[serde(default)]
     pub tab_id: Option<u64>,
+    pub terminal_command: Option<String>,
 }
 
 impl Pane {
+    // Zellij 0.46 PaneInfo.terminal_command is RunCommand::to_string()
+    // for the original command. pane_command can already be the agent.
+    pub fn launched_via(&self, socket: &str) -> bool {
+        self.terminal_command
+            .as_deref()
+            .and_then(|cmd| cmd.split_once(" _env "))
+            .and_then(|(_, args)| args.split_once(" -- "))
+            .is_some_and(|(path, _)| path == socket)
+    }
+
     pub fn key(&self) -> String {
         format!("terminal_{}", self.id)
     }
@@ -120,11 +131,11 @@ pub fn rename_initial_tab(session: &str, name: &str) -> Result<()> {
 }
 
 /// Name the worker pane only after its environment handoff has completed.
-pub fn name_tab_pane(session: &str, tab_id: u64, pane_name: &str) -> Result<String> {
+pub fn name_tab_pane(session: &str, tab_id: u64, pane_name: &str, socket: &str) -> Result<String> {
     for _ in 0..20 {
         if let Some(p) = list_panes(session)?
             .into_iter()
-            .find(|p| p.tab_id == Some(tab_id))
+            .find(|p| !p.exited && p.tab_id == Some(tab_id) && p.launched_via(socket))
         {
             let key = p.key();
             if let Err(e) = action(session, &["rename-pane", "--pane-id", &key, pane_name]) {

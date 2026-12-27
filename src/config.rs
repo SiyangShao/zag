@@ -252,17 +252,7 @@ pub fn user_path() -> Option<PathBuf> {
 
 /// The main checkout of the repo `dir` is in, also from inside a linked worktree.
 pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
-    let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .ok()?;
-        out.status
-            .success()
-            .then(|| PathBuf::from(String::from_utf8_lossy(&out.stdout).trim_end()))
-    };
+    let git = |args: &[&str]| crate::git::git(dir, args).ok().map(PathBuf::from);
     let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     if common.file_name().is_some_and(|n| n == ".git") {
         return common.parent().map(Path::to_path_buf);

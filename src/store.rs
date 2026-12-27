@@ -23,6 +23,11 @@ pub struct PaneRecord {
     #[serde(default)]
     pub role: Option<String>,
     pub worktree: Option<String>,
+    /// The _env command remains in Zellij's terminal_command after exec.
+    #[serde(default)]
+    pub launch_socket: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
     /// Worker only: who dispatched it, the main checkout, and where it branched from.
     #[serde(default)]
     pub boss: Option<String>,
@@ -108,19 +113,15 @@ impl Store {
         Ok(out)
     }
 
-    /// Give `key` the alias, taking it away from any other pane.
-    pub fn set_alias(&self, key: &str, alias: &str) -> Result<()> {
+    /// Release the alias from other panes before registering a new agent.
+    pub fn release_alias(&self, key: &str, alias: &str) -> Result<()> {
         for (k, mut rec) in self.panes()? {
             if k != key && rec.aliases.iter().any(|a| a == alias) {
                 rec.aliases.retain(|a| a != alias);
                 self.save_pane(&k, &rec)?;
             }
         }
-        let mut rec = self.pane(key)?;
-        if !rec.aliases.iter().any(|a| a == alias) {
-            rec.aliases.push(alias.to_string());
-        }
-        self.save_pane(key, &rec)
+        Ok(())
     }
 
     pub fn alias_of(&self, key: &str) -> Option<String> {

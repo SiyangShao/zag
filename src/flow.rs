@@ -1,7 +1,7 @@
 //! The workbench flows: open the boss tab, launch agents in panes, dispatch / diff / merge / remove workers.
 
 use crate::config::{Config, Profile, toml_str};
-use crate::store::Store;
+use crate::store::{PaneRecord, Store};
 use crate::{env_wire, plugin, prompts, zellij};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
@@ -10,7 +10,9 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+
+use crate::git::{self, apply_to_checkout, check_ignore, git, git_bytes};
 
 /// Absolute path of this binary: panes zellij spawns may not have it on PATH.
 pub fn zag_bin() -> String {
@@ -25,7 +27,7 @@ fn via_zag<T>(
     name: &str,
     args: &[&str],
     pass_env: &[String],
-    launch: impl FnOnce(&[String]) -> Result<T>,
+    launch: impl FnOnce(&[String], &str) -> Result<T>,
 ) -> Result<T> {
     // The CLI and the pane need to agree on the config, state and plugin directories.
     let paths = [
@@ -65,7 +67,7 @@ fn via_zag<T>(
             name.into(),
         ];
         cmd.extend(args.iter().map(|s| s.to_string()));
-        launch(&cmd)
+        launch(&cmd, socket)
     })
 }
 
@@ -137,6 +139,8 @@ pub fn inherit(socket: &str, args: Vec<String>) -> Result<()> {
         .context("could not receive the launch environment; open a fresh pane with zag")?;
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("_run")
+        .arg("--launch-socket")
+        .arg(socket)
         .args(args)
         .env_clear()
         .envs(std::env::vars_os().filter(|(k, _)| session_var(k)))
@@ -152,41 +156,11 @@ pub fn inherit(socket: &str, args: Vec<String>) -> Result<()> {
         "CODEX_THREAD_ID",
         "CODEX_SESSION_ID",
         "CODEX_TOOL_CALL_ID",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_PREFIX",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     ] {
         cmd.env_remove(key);
     }
+    git::clear_repo_env(&mut cmd);
     Err(cmd.exec()).context("starting zag in the new pane")
-}
-
-pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8_lossy(&git_bytes(dir, args)?)
-        .trim_end()
-        .to_string())
-}
-
-/// `git`, stdout byte-for-byte (patches may hold binary hunks and non-UTF-8 text).
-fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()?;
-    if !out.status.success() {
-        bail!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(out.stdout)
 }
 
 fn repo_top() -> Result<(PathBuf, String)> {
@@ -228,7 +202,7 @@ pub fn up(no_focus: bool, profile: &Profile, pass_env: &[String]) -> Result<()> 
                 format!("both `boss` and `boss-{repo}` are open in this session (see `zag ls`)")
             })?;
         profile.prepare_codex_effort()?;
-        via_zag(&name, &boss_args, pass_env, |cmd| {
+        via_zag(&name, &boss_args, pass_env, |cmd, _| {
             zellij::new_tab_cmd(&session, &tab, &top_s, cmd, no_focus)
         })?;
         println!("opened tab {tab}: {name} {}", profile.label());
@@ -249,7 +223,7 @@ pub fn up(no_focus: bool, profile: &Profile, pass_env: &[String]) -> Result<()> 
         profile.prepare_codex_effort()?;
         // A detached server can defer a new tab until a client attaches. Start
         // the boss as the initial command so the handoff can finish before exec.
-        via_zag("boss", &boss_args, pass_env, |cmd| {
+        via_zag("boss", &boss_args, pass_env, |cmd, _| {
             let ok = Command::new("zellij")
                 .current_dir(&top)
                 .args(["attach", "--create-background", &session, "--"])
@@ -268,6 +242,7 @@ pub fn up(no_focus: bool, profile: &Profile, pass_env: &[String]) -> Result<()> 
 
 pub struct RunArgs {
     pub name: String,
+    pub launch_socket: Option<String>,
     pub profile: Profile,
     pub role: String,
     pub boss: Option<String>,
@@ -286,11 +261,18 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
         .to_string();
     {
         let _lock = store.lock()?;
-        store.set_alias(&me, &a.name)?;
-        let mut rec = store.pane(&me)?;
-        rec.kind = Some(a.profile.agent.clone());
-        rec.profile = Some(a.profile.label());
-        rec.role = Some(a.role.clone());
+        store.release_alias(&me, &a.name)?;
+        // Zellij can reuse a terminal id. A new agent must not inherit aliases,
+        // a worktree or a successful merge from the previous occupant.
+        let mut rec = crate::store::PaneRecord {
+            aliases: vec![a.name.clone()],
+            launch_socket: a.launch_socket,
+            pid: Some(std::process::id()),
+            kind: Some(a.profile.agent.clone()),
+            profile: Some(a.profile.label()),
+            role: Some(a.role.clone()),
+            ..Default::default()
+        };
         if a.role == "worker" {
             rec.worktree = Some(cwd.clone());
             rec.branch = Some(format!("zag/{}", a.name));
@@ -379,10 +361,7 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
         }
         (agent, role) => bail!("unsupported: {agent} as {role}"),
     };
-    let err = cmd.exec();
-    eprintln!("zag: failed to start {}: {err}", p.agent);
-    std::thread::sleep(std::time::Duration::from_secs(3600));
-    Ok(())
+    Err(cmd.exec()).with_context(|| format!("failed to start {}", p.agent))
 }
 
 /// Absolute path to the repo's git common dir (the main repo's `.git`), for linked worktrees.
@@ -592,17 +571,17 @@ pub fn new(
     ];
     enum Target {
         Stacked(String),
-        Tab(u64),
+        Tab(u64, String),
     }
-    let launch = via_zag(name, &args, &cfg.pass_env, |cmd| match sibling {
+    let launch = via_zag(name, &args, &cfg.pass_env, |cmd, socket| match sibling {
         Some(sib) => zellij::new_pane_stacked(session, &sib, name, &wt_s, cmd).map(Target::Stacked),
         None => zellij::new_tab_cmd(session, &format!("zag-workers:{repo}"), &wt_s, cmd, true)
-            .map(Target::Tab),
+            .map(|tab| Target::Tab(tab, socket.to_owned())),
     });
     // Only a completed environment transfer can start _run. On failure let Git
     // refuse a dirty checkout, and never delete a branch that advanced.
     let pane = launch.inspect_err(|_| {
-        if let Err(e) = git(&top, &["worktree", "remove", &wt_s]).and_then(|_| {
+        if let Err(e) = remove_checkout(&top, &wt, false).and_then(|_| {
             git(
                 &top,
                 &[
@@ -618,7 +597,11 @@ pub fn new(
     })?;
     let key = match pane {
         Target::Stacked(key) => key,
-        Target::Tab(tab) => zellij::name_tab_pane(session, tab, name)?,
+        Target::Tab(tab, socket) => zellij::name_tab_pane(session, tab, name, &socket)
+            .unwrap_or_else(|e| {
+                eprintln!("zag: warning: worker launched, but could not identify its pane: {e:#}");
+                format!("tab {tab}")
+            }),
     };
     println!(
         "{name}: {} worker in {key}, worktree {wt_s}{seeded}",
@@ -722,7 +705,7 @@ fn copy_ignored(
         }
         input.push(0);
     }
-    let ignored_out = check_ignore(wt, input)?;
+    let ignored_out = check_ignore(wt, &input)?;
     let ignored: HashSet<&[u8]> = nul_split(&ignored_out)
         .map(|p| p.strip_prefix(b"./").unwrap_or(p))
         .collect();
@@ -839,73 +822,12 @@ fn slot_free(
     matches!(std::fs::symlink_metadata(wt.join(rel_path(rel))), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// `git -C wt check-ignore -z --stdin` on the NUL-terminated paths in `input`: the ignored ones.
-fn check_ignore(wt: &Path, input: Vec<u8>) -> Result<Vec<u8>> {
-    let mut child = Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(wt)
-        .args(["check-ignore", "-z", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().context("git stdin")?;
-    // From another thread: git answers as it reads, and could fill its stdout pipe first.
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output()?;
-    // 1: none of them is ignored.
-    if !matches!(out.status.code(), Some(0 | 1)) {
-        bail!(
-            "git check-ignore failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    if !matches!(writer.join(), Ok(Ok(()))) {
-        bail!("feeding git check-ignore failed");
-    }
-    Ok(out.stdout)
-}
-
 /// Give each tracked file of `wt` that `top` has unchanged from `base_sha` the mtime it has in
 /// `top`. Same content, same mtime: a build tool judges its caches in `wt` as it would in `top`.
 /// Files `top` changed keep their fresh mtimes, so what depends on them is rebuilt. Never follows
 /// a symlink; a file that fails is left as it is.
 fn carry_mtimes(top: &Path, wt: &Path, base_sha: &str) -> Result<()> {
-    // `git diff` refreshes the index and writes it back, even with --no-optional-locks: give it a
-    // copy of the checkout's, so the checkout is left exactly as it was.
-    let index_of = |dir: &Path| {
-        git(
-            dir,
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        )
-        .map(PathBuf::from)
-    };
-    let tmp =
-        TempIndex(index_of(wt)?.with_file_name(format!("zag-seed-index-{}", std::process::id())));
-    let _ = std::fs::remove_file(&tmp.0);
-    let index = index_of(top)?;
-    // No index (say a `--no-checkout` worktree): git starts from an empty one, everything counts
-    // as changed, and no mtime is carried over.
-    if index.exists() {
-        std::fs::copy(&index, &tmp.0).context("copying the checkout's index")?;
-        // With the original's mtime: git trusts an entry's stat data only if it is older than
-        // the index, and checks the content of the rest ("racy git").
-        let mtime = std::fs::metadata(&index)?.modified()?;
-        std::fs::File::options()
-            .write(true)
-            .open(&tmp.0)?
-            .set_modified(mtime)?;
-    }
-    let (ok, changed_out, msg) = git_run(
-        top,
-        &["diff", "-z", "--name-only", "--no-renames", base_sha, "--"],
-        Some(&tmp.0),
-        None,
-    )?;
-    if !ok {
-        bail!("git diff failed: {msg}");
-    }
+    let changed_out = git::changed_paths(top, base_sha)?;
     let changed: HashSet<&[u8]> = nul_split(&changed_out).collect();
     let tracked = git_bytes(wt, &["ls-files", "-z"])?;
     for p in nul_split(&tracked).filter(|p| !changed.contains(p)) {
@@ -945,29 +867,33 @@ fn make_writable(p: &Path) {
     }
 }
 
-/// `git worktree remove --force`; if read-only directories (from cloned caches) stopped it,
-/// `make_writable` and finish the job by hand. Not by running git again: it got as far as
-/// deleting the worktree's `.git` file, and no longer counts the directory as a worktree.
-/// Only for a linked worktree git has on record: a stale record could name a directory that is
-/// something else by now.
-fn remove_worktree(repo: &Path, wt: &Path) -> Result<()> {
-    if !is_linked_worktree(repo, wt)? {
+/// Git may unregister a worktree but fail to unlink read-only cache directories.
+/// Only finish that partial removal. A refusal (e.g. a locked worktree) is final.
+fn remove_checkout(repo: &Path, wt: &Path, force: bool) -> Result<()> {
+    if !is_linked_worktree(repo, wt)? || !wt.join(".git").is_file() {
         bail!(
             "{} is not a linked worktree of {}; not touching it",
             wt.display(),
             repo.display()
         );
     }
-    let Err(e) = git(
-        repo,
-        &["worktree", "remove", "--force", &wt.display().to_string()],
-    ) else {
+    let identity = std::fs::symlink_metadata(wt)?;
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(wt.to_str().context("invalid worktree path")?);
+    let Err(e) = git(repo, &args) else {
         return Ok(());
     };
+    use std::os::unix::fs::MetadataExt;
+    let same_dir = std::fs::symlink_metadata(wt)
+        .is_ok_and(|m| m.is_dir() && m.dev() == identity.dev() && m.ino() == identity.ino());
+    if !same_dir || is_linked_worktree(repo, wt)? {
+        return Err(e);
+    }
     make_writable(wt);
-    std::fs::remove_dir_all(wt)
-        .with_context(|| format!("{e:#}; then removing {}", wt.display()))?;
-    git(repo, &["worktree", "prune"]).map(drop)
+    std::fs::remove_dir_all(wt).with_context(|| format!("{e:#}; then removing {}", wt.display()))
 }
 
 /// Whether `wt` is one of `repo`'s linked worktrees (not its main checkout), going by
@@ -1033,10 +959,15 @@ fn cow_copy(_: &Path, _: &Path) -> Result<()> {
     bail!("not supported on this system")
 }
 
-fn worker(
-    store: &Store,
-    name: &str,
-) -> Result<(String, crate::store::PaneRecord, PathBuf, PathBuf, String)> {
+struct Worker {
+    key: String,
+    rec: PaneRecord,
+    wt: PathBuf,
+    repo: PathBuf,
+    base: String,
+}
+
+fn worker(store: &Store, name: &str) -> Result<Worker> {
     let (key, rec) = store.by_alias(name)?;
     if rec.role.as_deref() != Some("worker") {
         bail!("{name:?} is not a worker");
@@ -1044,155 +975,39 @@ fn worker(
     let wt = PathBuf::from(rec.worktree.clone().context("worker has no worktree")?);
     let repo = PathBuf::from(rec.repo.clone().context("worker has no repo")?);
     let base = rec.base.clone().context("worker has no base")?;
-    Ok((key, rec, wt, repo, base))
+    if wt.try_exists()?
+        && (!wt.join(".git").is_file()
+            || !is_linked_worktree(&repo, &wt)?
+            || git_common_dir(&wt)? != git_common_dir(&repo)?)
+    {
+        bail!(
+            "{} is no longer a linked worktree of {}",
+            wt.display(),
+            repo.display()
+        );
+    }
+    Ok(Worker {
+        key,
+        rec,
+        wt,
+        repo,
+        base,
+    })
 }
 
-/// `git diff` flags for a patch that `git apply` takes back whatever the user's config says
-/// (`diff.noprefix` would make apply's -p1 strip a real directory; external diffs and textconv
-/// would produce text that is not the file).
-const PATCH_FLAGS: &[&str] = &[
-    "--binary",
-    "--color=never",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-];
-
-/// The worker's whole change vs. where it branched: committed, uncommitted and new files,
-/// minus its report file.
 fn worker_patch(wt: &Path, base: &str) -> Result<Vec<u8>> {
-    git(wt, &["add", "--all", "--intent-to-add"])?;
-    let mut args = vec!["diff"];
-    args.extend_from_slice(PATCH_FLAGS);
-    args.extend_from_slice(&[base, "--", ".", ":(exclude).zag-report.md"]);
-    git_bytes(wt, &args)
+    git::worker_diff(wt, base, false)
 }
 
 pub fn diff(store: &Store, name: &str) -> Result<()> {
-    let (_, _, wt, _, base) = worker(store, name)?;
-    let patch = worker_patch(&wt, &base)?;
+    let Worker { wt, base, .. } = worker(store, name)?;
+    let patch = git::worker_diff(&wt, &base, true)?;
     if patch.is_empty() {
         println!("(no changes)");
     } else {
         std::io::stdout().write_all(&patch)?;
     }
     Ok(())
-}
-
-/// Run `git -C repo args`, optionally against another index file and with `input` on stdin.
-/// Returns success, stdout, and stdout+stderr for messages.
-fn git_run(
-    repo: &Path,
-    args: &[&str],
-    index: Option<&Path>,
-    input: Option<&[u8]>,
-) -> Result<(bool, Vec<u8>, String)> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo).args(args);
-    if let Some(index) = index {
-        cmd.env("GIT_INDEX_FILE", index);
-    }
-    let stdin = if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    };
-    let mut child = cmd
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    // If git quits early its own error says why; a broken pipe here would only hide that.
-    let wrote = match input {
-        Some(input) => child.stdin.take().context("git stdin")?.write_all(input),
-        None => Ok(()),
-    };
-    let out = child.wait_with_output()?;
-    let msg = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if out.status.success() {
-        wrote.with_context(|| format!("feeding git {}", args.join(" ")))?;
-    }
-    Ok((out.status.success(), out.stdout, msg.trim().to_string()))
-}
-
-/// Removes the temporary index file however `apply_to_checkout` exits.
-struct TempIndex(PathBuf);
-impl Drop for TempIndex {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let _ = std::fs::remove_file(self.0.with_extension("lock"));
-    }
-}
-
-/// 3-way-apply `patch` to the working tree of `repo`, on top of whatever uncommitted (staged or
-/// not) changes are there, leaving the real index untouched. All or nothing: on a conflict or any
-/// other failure the working tree is left as it was. Returns git's message on failure.
-///
-/// `git apply --3way` alone won't do: it works on the index (whose entries are often HEAD's, not
-/// the working tree's) and refuses files whose working copy differs from the index. So:
-/// 1. a temporary index gets a snapshot W of the working tree (`git add --all`);
-/// 2. the patch is 3-way-applied to that index only (`--cached`): conflicts stay in the temp file;
-/// 3. the merged result M is written out, and the plain diff W..M is applied to the working tree,
-///    which matches W, so it applies cleanly (and atomically) without touching the real index.
-fn apply_to_checkout(repo: &Path, patch: &[u8]) -> Result<std::result::Result<(), String>> {
-    let index = PathBuf::from(git(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-    )?);
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp =
-        TempIndex(index.with_file_name(format!("zag-merge-index-{}-{seq}", std::process::id())));
-    let _ = std::fs::remove_file(&tmp.0);
-    if index.exists() {
-        // Starting from the real index keeps its stat cache, so `add --all` only hashes changed files.
-        std::fs::copy(&index, &tmp.0).context("copying the index for a trial merge")?;
-    }
-    let t = Some(tmp.0.as_path());
-    let step =
-        |args: &[&str], input: Option<&[u8]>| -> Result<std::result::Result<String, String>> {
-            let (ok, out, msg) = git_run(repo, args, t, input)?;
-            Ok(if ok {
-                Ok(String::from_utf8_lossy(&out).trim().to_string())
-            } else {
-                Err(msg)
-            })
-        };
-    if let Err(m) = step(&["add", "--all", "--", ":/"], None)? {
-        bail!("snapshotting the working tree failed: {m}");
-    }
-    let before = match step(&["write-tree"], None)? {
-        Ok(t) => t,
-        Err(m) => bail!("snapshotting the working tree failed: {m}"),
-    };
-    if let Err(m) = step(
-        &["apply", "--cached", "--3way", "--whitespace=nowarn"],
-        Some(patch),
-    )? {
-        return Ok(Err(m));
-    }
-    let after = match step(&["write-tree"], None)? {
-        Ok(t) => t,
-        Err(m) => return Ok(Err(m)),
-    };
-    let mut args = vec!["diff", "--no-renames"];
-    args.extend_from_slice(PATCH_FLAGS);
-    args.extend_from_slice(&[&before, &after]);
-    let (ok, change, msg) = git_run(repo, &args, t, None)?;
-    if !ok {
-        return Ok(Err(msg));
-    }
-    if change.is_empty() {
-        return Ok(Ok(()));
-    }
-    // No --index/--cached: only the working tree is written, never the real index.
-    let (ok, _, msg) = git_run(repo, &["apply", "--whitespace=nowarn"], None, Some(&change))?;
-    Ok(if ok { Ok(()) } else { Err(msg) })
 }
 
 /// Stable for a given zag build; a rebuild between merge and rm at worst makes rm ask for --force.
@@ -1205,17 +1020,20 @@ fn patch_hash(patch: &[u8]) -> u64 {
 
 /// Apply the worker's change to the main checkout, uncommitted: the user commits (and signs) it.
 pub fn merge(store: &Store, name: &str) -> Result<()> {
-    let (key, mut rec, wt, repo, base) = worker(store, name)?;
+    let _lock = store.lock()?;
+    let Worker {
+        key,
+        mut rec,
+        wt,
+        repo,
+        base,
+    } = worker(store, name)?;
     let patch = worker_patch(&wt, &base)?;
     if patch.is_empty() {
         bail!("{name} has no changes to merge");
     }
-    if let Err(msg) = apply_to_checkout(&repo, &patch)? {
-        bail!(
-            "merge of {name} into {} had conflicts or failed; nothing was applied:\n{msg}",
-            repo.display()
-        );
-    }
+    apply_to_checkout(&repo, &patch)
+        .with_context(|| format!("merge of {name} into {} failed", repo.display()))?;
     rec.merged = true;
     rec.merged_patch = Some(patch_hash(&patch));
     store.save_pane(&key, &rec)?;
@@ -1224,45 +1042,149 @@ pub fn merge(store: &Store, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn rm(store: &Store, session: &str, name: &str, force: bool) -> Result<()> {
-    let (key, rec, wt, repo, base) = worker(store, name)?;
-    if !force && wt.exists() {
-        let patch = worker_patch(&wt, &base)?;
-        if !patch.is_empty() {
-            match rec.merged_patch {
-                None if !rec.merged => {
-                    bail!(
-                        "{name} has unmerged changes; `zag merge {name}` first, or `zag rm --force {name}`"
-                    )
-                }
-                Some(h) if h != patch_hash(&patch) => bail!(
-                    "{name} changed since it was merged; review `zag diff {name}` against your checkout, \
-                     or `zag rm --force {name}` to drop the later changes"
-                ),
-                _ => {}
+// Check before closing the pane and again after the last opportunity for the
+// worker to write. An index lock is independent of a Git worktree lock.
+fn check_removal(worker: &Worker, name: &str, branch: &str, force: bool) -> Result<()> {
+    let Worker { wt, base, rec, .. } = worker;
+    if !wt.try_exists()? {
+        if force {
+            return Ok(());
+        }
+        bail!(
+            "missing worktree {}; cannot verify changes before deleting {branch}",
+            wt.display()
+        );
+    }
+    let admin = PathBuf::from(git(wt, &["rev-parse", "--absolute-git-dir"])?);
+    if admin.join("locked").try_exists()? {
+        bail!(
+            "{} is locked; unlock it with git worktree unlock first",
+            wt.display()
+        );
+    }
+    if git(wt, &["symbolic-ref", "--quiet", "HEAD"])
+        .ok()
+        .as_deref()
+        != Some(&format!("refs/heads/{branch}"))
+    {
+        bail!(
+            "{} is no longer on {branch}; check its branch before removal",
+            wt.display()
+        );
+    }
+    if force {
+        return Ok(());
+    }
+    let lock = admin.join("index.lock");
+    if lock.try_exists()? {
+        bail!("{name} has a locked Git index");
+    }
+    // A staged version may exist nowhere else when the same path was also
+    // edited or deleted in the working tree. The patch only covers the latter.
+    let status = git_bytes(
+        wt,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if nul_split(&status).any(|entry| entry[0] != b' ' && entry.get(1) != Some(&b' ')) {
+        bail!(
+            "{name} has conflicts or staged changes that differ from the working tree; review git status first"
+        );
+    }
+    let patch = worker_patch(wt, base)?;
+    let merged = rec.merged_patch;
+    if !patch.is_empty() && merged != Some(patch_hash(&patch)) {
+        let reason = if merged.is_some() {
+            "changed since it was merged"
+        } else {
+            "has unmerged changes"
+        };
+        bail!(
+            "{name} {reason}; review `zag diff {name}` first, or `zag rm --force {name}` to discard changes"
+        );
+    }
+    if lock.try_exists()? {
+        bail!("{name} has a locked Git index");
+    }
+    Ok(())
+}
+
+// Zellij 0.46 closes the pane and sends SIGHUP. The thread waiting for
+// the child runs independently, so list-panes alone cannot confirm exit.
+fn wait_for_worker_exit(pid: u32) -> Result<()> {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+    use std::time::{Duration, Instant};
+
+    let pid = Pid::from_raw(i32::try_from(pid)?);
+    anyhow::ensure!(pid.as_raw() > 0, "invalid worker PID");
+    let start = Instant::now();
+    loop {
+        match kill(pid, None) {
+            // Signal 0 only probes the process.
+            Err(Errno::ESRCH) => return Ok(()),
+            Err(e) => return Err(e).context("checking worker exit"),
+            Ok(()) if start.elapsed() >= Duration::from_secs(2) => {
+                bail!("worker process {pid} has not exited; keeping the worktree")
             }
+            Ok(()) => std::thread::sleep(Duration::from_millis(25)),
         }
     }
-    // Forget first: otherwise the plugin sees the pane vanish and reports the worker as gone.
+}
+
+pub fn rm(store: &Store, session: &str, name: &str, force: bool) -> Result<()> {
+    let _lock = store.lock()?;
+    let worker = worker(store, name)?;
+    let Worker { key, rec, .. } = &worker;
+    let branch = format!("zag/{name}");
+    if rec.branch.as_ref().is_some_and(|b| b != &branch) {
+        bail!("unexpected branch in {name}'s pane record");
+    }
+    let check = || check_removal(&worker, name, &branch, force);
+    check()?;
+    // Include held command panes. Zellij leaves these visible after exit.
+    if let Some(pane) = zellij::list_panes(session)?
+        .into_iter()
+        .find(|p| p.key() == *key)
+    {
+        if rec
+            .launch_socket
+            .as_deref()
+            .is_some_and(|socket| !pane.launched_via(socket))
+        {
+            bail!("{key} no longer belongs to {name}; refusing to close it");
+        }
+        zellij::close(session, key)?;
+        if zellij::list_panes(session)?.iter().any(|p| p.key() == *key) {
+            bail!("{name}'s pane is still present; retry removal after it closes");
+        }
+    }
+    if let Some(pid) = rec.pid {
+        wait_for_worker_exit(pid)?;
+    }
     let _ = plugin::call(session, "forget", name);
-    if zellij::find_pane(session, &key)?.is_some() {
-        let _ = zellij::close(session, &key);
-    }
-    if wt.exists() {
-        remove_worktree(&repo, &wt)?;
+    check()?;
+    let Worker { key, wt, repo, .. } = worker;
+    if wt.try_exists()? {
+        remove_checkout(&repo, &wt, true)?;
     } else {
-        // The directory was deleted by hand: git still counts the branch as checked out there
-        // and refuses to delete it until the stale worktree entry is pruned.
-        let _ = git(&repo, &["worktree", "prune"]);
+        // Explicit --force on a missing worktree. Never prune unrelated registrations.
+        let list = git_bytes(&repo, &["worktree", "list", "--porcelain", "-z"])?;
+        if nul_split(&list)
+            .any(|field| field.strip_prefix(b"worktree ") == Some(wt.as_os_str().as_bytes()))
+        {
+            git(
+                &repo,
+                &["worktree", "remove", "--force", &wt.display().to_string()],
+            )?;
+        }
     }
-    if let Err(e) = git(
-        &repo,
-        &[
-            "branch",
-            "-D",
-            rec.branch.as_deref().unwrap_or(&format!("zag/{name}")),
-        ],
-    ) {
+    if let Err(e) = git(&repo, &["branch", "-D", "--", &branch]) {
         eprintln!("zag: warning: {e:#}");
     }
     store.remove_pane(&key)?;
@@ -1376,7 +1298,7 @@ mod tests {
                 }),
             )
         });
-        apply_to_checkout(&r.0, &p).unwrap().unwrap();
+        apply_to_checkout(&r.0, &p).unwrap();
         assert_eq!(
             r.read("a.txt").unwrap(),
             lines(|i| match i {
@@ -1394,7 +1316,7 @@ mod tests {
         let p = r.patch(|w| w.write("a.txt", &lines(|i| (i == 8).then_some("worker"))));
         // The user edits after the worker branched off.
         r.write("a.txt", &lines(|i| (i == 1).then_some("user")));
-        apply_to_checkout(&r.0, &p).unwrap().unwrap();
+        apply_to_checkout(&r.0, &p).unwrap();
         assert_eq!(
             r.read("a.txt").unwrap(),
             lines(|i| match i {
@@ -1418,8 +1340,8 @@ mod tests {
         r.git(&["add", "a.txt"]);
         r.write("a.txt", &lines(|i| (i == 4).then_some("user, again")));
         let before = r.state();
-        let err = apply_to_checkout(&r.0, &p).unwrap().unwrap_err();
-        assert!(err.contains("conflict"), "{err}");
+        let err = apply_to_checkout(&r.0, &p).unwrap_err();
+        assert!(err.to_string().contains("conflict"), "{err}");
         assert_eq!(r.state(), before);
     }
 
@@ -1441,7 +1363,7 @@ mod tests {
             );
             w.write("b.txt", "unstaged bee\nworker bee\n");
         });
-        apply_to_checkout(&r.0, &p).unwrap().unwrap();
+        apply_to_checkout(&r.0, &p).unwrap();
         assert_eq!(r.git(&["ls-files", "-s"]), index_before);
         assert_eq!(
             r.read("a.txt").unwrap(),
@@ -1469,7 +1391,7 @@ mod tests {
             std::fs::remove_file(w.0.join("b.txt")).unwrap();
             std::fs::write(w.0.join("img.bin"), [9u8, 0, 8, 255, 0]).unwrap();
         });
-        apply_to_checkout(&r.0, &p).unwrap().unwrap();
+        apply_to_checkout(&r.0, &p).unwrap();
         assert_eq!(r.read("new.txt").unwrap(), "new\n");
         assert!(r.read("b.txt").is_none());
         assert_eq!(
@@ -1489,7 +1411,7 @@ mod tests {
         });
         r.write("new.txt", "user's own\n");
         let before = r.state();
-        assert!(apply_to_checkout(&r.0, &p).unwrap().is_err());
+        assert!(apply_to_checkout(&r.0, &p).is_err());
         assert_eq!(r.state(), before);
     }
 
@@ -1597,7 +1519,7 @@ mod tests {
             !w.0.join(format!(".zag-cow-probe-{}", std::process::id()))
                 .exists()
         );
-        let gd = PathBuf::from(w.git(&["rev-parse", "--path-format=absolute", "--git-dir"]));
+        let gd = PathBuf::from(r.git(&["rev-parse", "--path-format=absolute", "--git-dir"]));
         assert!(std::fs::read_dir(gd).unwrap().all(|e| {
             !e.unwrap()
                 .file_name()
@@ -1914,6 +1836,34 @@ mod tests {
     }
 
     #[test]
+    fn worker_patch_preserves_the_real_index() {
+        let r = Repo::new("review-index");
+        let base = r.git(&["rev-parse", "HEAD"]);
+        let w = worktree(&r, &base);
+        w.write("b.txt", "staged\n");
+        w.git(&["add", "b.txt"]);
+        w.write("b.txt", "working copy\n");
+        w.write("new.txt", "untracked\n");
+        w.write(".zag-report.md", "private report\n");
+        let index = w.git(&["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        let before = std::fs::read(&index).unwrap();
+        let patch = String::from_utf8(worker_patch(&w.0, &base).unwrap()).unwrap();
+        assert!(patch.contains("+working copy") && patch.contains("+untracked"));
+        assert!(!patch.contains("private report"));
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+    }
+
+    #[test]
+    fn remove_worktree_respects_git_lock() {
+        let r = Repo::new("locked");
+        let w = worktree(&r, "HEAD");
+        w.write("keep", "mine");
+        r.git(&["worktree", "lock", w.0.to_str().unwrap()]);
+        assert!(remove_checkout(&r.0, &w.0, true).is_err());
+        assert_eq!(w.read("keep").as_deref(), Some("mine"));
+    }
+
+    #[test]
     fn remove_worktree_leaves_unregistered_dirs_alone() {
         let r = Repo::new("n");
         // A directory where a stale record says a worktree was: never git's to remove.
@@ -1925,16 +1875,16 @@ mod tests {
 ",
         )
         .unwrap();
-        let e = remove_worktree(&r.0, &other).unwrap_err().to_string();
+        let e = remove_checkout(&r.0, &other, true).unwrap_err().to_string();
         assert!(e.contains("not a linked worktree"), "{e}");
         assert_eq!(
             std::fs::read_to_string(other.join("d/f")).unwrap(),
             "mine\n"
         );
         // Nor is the main checkout, nor a path that is not there.
-        assert!(remove_worktree(&r.0, &r.0).is_err());
+        assert!(remove_checkout(&r.0, &r.0, true).is_err());
         assert!(r.read("b.txt").is_some());
-        assert!(remove_worktree(&r.0, &r.0.with_extension("missing")).is_err());
+        assert!(remove_checkout(&r.0, &r.0.with_extension("missing"), true).is_err());
         std::fs::remove_dir_all(&other).unwrap();
     }
 
@@ -1952,12 +1902,13 @@ mod tests {
             std::fs::set_permissions(w.0.join(d), std::fs::Permissions::from_mode(0o555)).unwrap();
         }
         // Through another spelling of the same path.
-        remove_worktree(
+        remove_checkout(
             &r.0,
             &w.0.parent()
                 .unwrap()
                 .join(".")
                 .join(w.0.file_name().unwrap()),
+            true,
         )
         .unwrap();
         assert!(!w.0.exists());
@@ -2279,7 +2230,7 @@ mod review_tests {
             .collect();
         std::fs::write(dir.join("sub/deep/x.txt"), &body).unwrap();
         let idx = sh(&dir, &["ls-files", "-s"]);
-        apply_to_checkout(&dir, &p).unwrap().unwrap();
+        apply_to_checkout(&dir, &p).unwrap();
         assert!(!dir.join("sub/deep/x.txt").exists());
         assert_eq!(
             std::fs::read_to_string(dir.join("sub/moved.txt")).unwrap(),
@@ -2302,7 +2253,7 @@ mod review_tests {
         let p = patch(&dir, |w| {
             std::fs::write(w.join("sub/deep/added.txt"), "a\n").unwrap()
         });
-        let r = apply_to_checkout(&dir, &p).unwrap();
+        let r = apply_to_checkout(&dir, &p);
         let ok = dir.join("sub/deep/added.txt").exists();
         let wrong = dir.join("deep/added.txt").exists();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2334,7 +2285,7 @@ mod review_tests {
         let p = patch(&main, |w| {
             std::fs::write(w.join("sub/deep/x.txt"), "worker\n").unwrap()
         });
-        apply_to_checkout(&main, &p).unwrap().unwrap();
+        apply_to_checkout(&main, &p).unwrap();
         assert_eq!(
             std::fs::read_to_string(main.join("sub/deep/x.txt")).unwrap(),
             "worker\n"
@@ -2354,14 +2305,14 @@ mod review_tests {
         let p = patch(&dir, |w| {
             std::fs::write(w.join("sub/y.txt"), "worker\n").unwrap()
         });
-        apply_to_checkout(&dir, &p).unwrap().unwrap();
-        apply_to_checkout(&dir, &p).unwrap().unwrap();
+        apply_to_checkout(&dir, &p).unwrap();
+        apply_to_checkout(&dir, &p).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join("sub/y.txt")).unwrap(),
             "worker\n"
         );
         std::fs::write(dir.join("sub/y.txt"), "user\n").unwrap();
-        assert!(apply_to_checkout(&dir, &p).unwrap().is_err());
+        assert!(apply_to_checkout(&dir, &p).is_err());
         assert!(leftovers(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
