@@ -3,7 +3,7 @@
 [English](README.md) · **简体中文**
 
 一个架在 [zellij](https://zellij.dev) 上的极薄多 agent 工作台。在 git 仓库里运行 `zag`：你会得到一个
-**boss** agent（Claude Code 或 Antigravity `agy`），它把你的任务拆开，派给若干 **worker**（Claude Code 或 `agy`，模型和推理强度由你配置的 profile 决定），
+**boss** agent（默认 Codex，也可以配置成 Antigravity `agy` 或 Claude Code），它把你的任务拆开，派给若干 **worker**（可选范围相同，模型和推理强度由你配置的 profile 决定），
 每个 worker 在自己的 git worktree 里干活；boss 审查它们的改动，合并到你的工作区（不提交），最后向你汇报结果。
 
 你只跟 boss 说话。如果你关心每个 agent 具体怎么干，那就自己开几个 zellij 窗口，不需要 zag。
@@ -11,9 +11,12 @@
 ## 原则
 
 - **原生优先。** 一切都通过 zellij 完成：pane、tab、zellij 读到的 agent 状态（OSC 7501），以及一个 zellij 插件。
-  不用 hook，没有常驻进程，不往任何 agent 的配置文件里写东西。
+  不用 hook，没有常驻进程，保留 agent 的全局默认设置。
 - **agent 保持交互式。** worker 一直保留上下文，审查后要它返工时，它记得自己做过什么。
 - **提交由你来做。** zag 从不提交；合并进来的改动以未提交状态留在你的工作区。
+  如果你授权 Codex 创建或修改提交，zag 会提示它在提交信息末尾加入且只保留一条 `Co-authored-by: Codex <noreply@openai.com>`。
+  用户或仓库另有署名要求时优先遵从。
+  `zag merge` 会丢弃 worker 的提交信息，最终署名由执行提交的 agent 决定。手动提交、agy 和 Claude 的署名设置保持原样。
 - **boss 可以替你回答确认框。** worker 以 CLI 的自动权限模式运行；仍然停在权限确认框上时，boss 看清内容后
   批准一次、拒绝，或交给你（`approvals = "boss"`，默认）；也可以设成全部由你处理（`approvals = "user"`）。
   zag 只会选“只批准这一次”或取消，从不选“总是允许”。
@@ -23,13 +26,17 @@
 ```
  tab zag:<仓库>                  tab zag-workers:<仓库>（后台）
 ┌──────────────────┐            ┌──────────────────┐
-│ boss（claude）    │  zag new   │ worker a（claude）│  各自在 <仓库>.wt/<名字>
+│ boss（codex）     │  zag new   │ worker a（codex） │  各自在 <仓库>.wt/<名字>
 │                  │ ─────────▶ │ worker b（agy）   │  叠放的 pane
 └──────────────────┘            └──────────────────┘
           ▲                               │
           │    zag 插件（跑在 zellij 里）   │
           └── 盯着每个 pane 的状态，等对方空闲时把消息打进去 ──┘
 ```
+
+默认提示词要求 boss 主动拆分任务，有多少工作能独立推进，就据此安排人手。
+多个 Codex 可以分头解决难题，同时让多个 `agy` Helium 处理简单实现和测试。每份补丁在合并前交给强模型独立审查。
+你可以指定人数、模型和分工，也可以让 boss 独自完成。
 
 - **worker → boss：** worker 每次结束一轮之前，在自己的 worktree 里写 `.zag-report.md`（第一行 `done` 或 `ask`）。
   插件看到 worker 停下，就通知 boss 去读报告。
@@ -42,7 +49,7 @@
 ## 安装
 
 需要 zellij ≥ 0.46.1、带 `wasm32-wasip1` 目标的 Rust（Fedora：`dnf install rust-std-static-wasm32-wasip1`），
-以及 agent 命令行工具（`claude`，可选 `agy`）。
+以及 agent 命令行工具（`codex`，可选 `agy`、`claude`）。
 
 ```sh
 ./build.sh          # 先编译插件，再把 zag 安装到 ~/.cargo/bin
@@ -50,6 +57,23 @@
 
 zag 第一次加载插件时，zellij 会在一个浮动窗口里请你授权：读取 pane 状态、接收 `zag` 命令、往 agent pane 里输入。
 只需授权一次。
+
+### 环境变量
+
+`pass_env` 指定从调用方传给新窗格的变量名。boss 启动时取 `zag` 的环境，worker 启动时取 `zag new` 的环境。
+默认传递 `PATH`、`EDITOR` 和 `VISUAL`。如果需要代理，可以在 `~/.config/zag/config.toml` 的顶层写入
+
+```toml
+pass_env = ["PATH", "EDITOR", "VISUAL", "HTTPS_PROXY", "NO_PROXY"]
+```
+
+后面的配置层整体替换列表。`[]` 关闭可选透传。只填变量名，别把令牌写进文件。
+`zag profiles` 显示生效的名单。zag 通过一次性本地 Unix socket 传值，窗格命令行里看不到这些值。
+
+zag 另外保留调用方的 `HOME`、`XDG_CONFIG_HOME`、`XDG_STATE_HOME`、`XDG_DATA_HOME` 和 `CODEX_HOME`，
+以及新窗格的终端、语言、桌面和 SSH agent 等基础环境。`PWD` 取实际工作目录。
+父 agent 的会话标识和指向旧工作区的 Git 变量不会传给新 agent。
+这个名单控制 agent 启动时的环境，shell 启动脚本仍可自行设置变量。改完请用 zag 新开窗格，重新连接不会刷新已有进程。
 
 ## 命令
 
@@ -65,25 +89,37 @@ zag 第一次加载插件时，zellij 会在一个浮动窗口里请你授权：
 | `zag merge <名字>` | 把 worker 的改动应用到你的工作区，不提交 |
 | `zag rm <名字> [--force]` | 关掉 worker，删除它的 worktree 和分支 |
 | `zag screen <名字> [--full]` | 打印 agent pane 当前的屏幕（`--full` 带滚动历史） |
-| `zag approve <名字> "<片段>"` | 批准 worker 的确认框一次（输入 `1`）；仅当插件报告它 blocked、屏幕上认得出 claude / agy 的确认框、且确认框里包含 `<片段>` 时才输入 |
+| `zag approve <名字> "<片段>"` | 批准 worker 的确认框一次（输入 `1`）；仅当插件报告它 blocked、屏幕上认得出 codex / agy / claude 的确认框、且确认框里包含 `<片段>` 时才输入 |
 | `zag deny <名字> ["<消息>"]` | 取消 worker 的确认框（Esc），再把消息排队发给它 |
+
+如果 `zag ls` 显示 `paused`，说明粘贴后窗格状态发生变化，zag 已取消回车并暂停后续投递。
+请检查该窗格的输入，按需清空或修改，手动开始新一轮即可恢复投递。
 
 ## 配置
 
-**profile** 指定一个 agent 命令行工具（`claude` 或 `agy`），以及可选的模型、推理强度、额外启动参数，
+可以从 [config.example.toml](config.example.toml) 开始配置 Codex 和 agy。
+把它放到 `~/.config/zag/config.toml` 或主工作区的 `.zag/config.toml`，
+用 `zag profiles` 检查合并后的配置，再启动新窗格。
+
+**请在可信仓库中使用 zag。** 如果仓库已有 `.zag/config.toml`，请先检查内容。
+项目配置会覆盖用户配置，包括环境变量名单和 CLI 启动参数。zag 启动 Codex 时会为本次运行设置信任当前项目。
+
+**profile** 指定一个 agent 命令行工具（`codex`、`agy` 或 `claude`），以及可选的模型、推理强度、额外启动参数，
 和给 boss 看的用途说明。boss 用 `boss` 指定的 profile 启动；`zag new` 用 `-p <profile>`，不写就用 `worker` 指定的。
 
 ```toml
-boss = "opus"        # boss 用的 profile
-worker = "helium"    # zag new 不写 -p 时用的 profile
+boss = "astra"       # boss 用的 profile
+worker = "astra"     # zag new 不写 -p 时用的 profile
+agents = ["codex", "agy"]  # zag 可以启动哪些 agent CLI；要启用 claude 就加上 "claude"
+pass_env = ["PATH", "EDITOR", "VISUAL"]
 approvals = "boss"   # worker 的权限确认框谁来回答："boss"（拿不准时交给你）| "user"
 clone = "auto"       # 把 gitignored 条目 CoW 克隆到新 worktree："auto" | "off"
 clone_exclude = [".env", ".env.*", "*.pem", "*.key", "*.tfstate", "*.tfstate.*"]
 
-[profiles.opus]
-agent = "claude"     # claude | agy
-model = "opus"       # 可选：传 --model；不写就用 CLI 自己的默认
-effort = "high"      # 可选：传 --effort；不写就用 CLI 自己的默认
+[profiles.astra]
+agent = "codex"      # codex | agy | claude
+model = "gpt-6.3-astra"  # 可选：传 --model；不写就用 CLI 自己的默认
+effort = "high"      # 可选：传 --effort（Codex 用独立 profile）；不写就用 CLI 自己的默认
 args = []            # 可选：额外启动参数，原样追加
 use_for = "..."      # 可选：给 boss 看的用途说明
 ```
@@ -93,9 +129,17 @@ use_for = "..."      # 可选：给 boss 看的用途说明
 （`args` 整体替换，写 `""` 清空该字段）；agent 不同则整体替换。命令行上，`--agent` / `--model` / `--effort`
 在选中的 profile 上单项覆盖；`--agent` 改变了 agent 时丢弃 profile 的模型、强度和额外参数；`--model ""` 表示不传 `--model`。
 
-内置默认 boss 用 `opus`，worker 用 `helium`。`claude`、`agy` 两个 profile 不传模型参数（用你的 CLI 自己的默认）；
-`opus`（claude）做实现和审查，`carbon`、`neon`（agy）做跨文件 brainstorm 和核实，`helium`（agy）做执行。
-价格：carbon > opus > neon > helium。zag 不校验模型名和强度。模型和强度只通过启动参数设置：在会话里用
+**`agents`** 列出 zag 可以启动的 agent CLI，后面的层整体替换前面的。agent 不在列表里的 profile 被禁用：
+`zag profiles` 会标出来，boss 看不到它，启动它会报错。默认禁用 claude；要启用就写
+`agents = ["codex", "agy", "claude"]`。
+如果旧配置默认选择了 `opus`，可以启用 Claude 或把默认值改成 `astra`。
+也可以用 `-p astra` 临时覆盖已禁用的默认 profile。
+
+boss 和 worker 默认都用 `astra`（Codex）。从其他 agent 切换到 Codex 时，如果 `astra` 仍是 Codex profile，
+则使用它的模型和强度。指定相同的 agent 会沿用所选 profile 的设置。模型和强度都可以通过命令行覆盖。
+agy 的 `carbon` 负责复杂方案推演和交叉审查，`neon` 负责调研与复现，`helium` 负责简单实现和测试。价格从高到低为 carbon、neon、helium。
+`opus`（claude，已禁用）做实现和审查。`claude`（已禁用）、`agy` 两个 profile 不传模型参数（用你的 CLI 自己的默认）。
+zag 不校验模型名和强度。模型和强度只通过启动参数设置：在会话里用
 `/model`、`/effort` 会改写 CLI 的全局设置，并行的 agent 会互相覆盖。
 
 ### worktree CoW 克隆
@@ -119,6 +163,7 @@ use_for = "..."      # 可选：给 boss 看的用途说明
 
 ## 磁盘上的文件
 
+- `$CODEX_HOME/zag-effort-<level>.config.toml` 按需保存对应的 Codex 推理强度。
 - `plugin/`：zellij 插件（wasm）；打包在 `zag` 二进制里，使用时写到 `~/.local/share/zag/zag-plugin.wasm`。
 - `~/.local/state/zag/<session>/panes/`：哪个 pane 是哪个 agent、用的哪个 profile，以及每个 worker 的 worktree
   和派发时的基准提交（diff / merge / rm 要用）。
@@ -128,7 +173,21 @@ use_for = "..."      # 可选：给 boss 看的用途说明
 - `<主工作区>/.zag/config.toml`：仓库的配置（如果有）；`zag config init --project` 写它和 `.zag/.gitignore`（`*`），
   不碰仓库里已有的任何文件。除此之外 zag 不会创建 `.zag/`。
 
-除 profile 里的参数外，zag 传给 agent 的特定参数：`agy` 会用到两个 `--add-dir`——boss 和 worker 都传
+除 profile 里的参数外，zag 传给 agent 的特定参数：
+
+默认情况下，zag 启动 Codex 时传入 `--no-daemon` 和 `--approve-for-me`，使用可写工作目录的沙箱和自动审核。
+zag 的规则、工作目录信任和关闭启动更新检查通过 `-c` 传入，只对本次启动生效。
+
+设置 `effort = "high"` 时，zag 使用 `--profile zag-effort-high`，首次启动时在
+`$CODEX_HOME`（默认 `~/.codex`）下创建 `zag-effort-high.config.toml`，只写入
+`model_reasoning_effort`。每种强度共用一个文件。Codex 自己可能往里面保存界面设置。
+zag 不覆盖已有文件，也不修改全局 `config.toml`。项目级 Codex 配置可以覆盖 profile 的强度。
+
+如果 `args` 已经指定 Codex profile，zag 会保留其权限策略，设置强度时沿用 `-c`。如果指定了自定义权限参数，
+例如 `args = ['-c', 'approvals_reviewer="user"']`，zag 也会保留旧的权限参数，以便自定义设置生效。
+这些情况下 Codex 仍可能显示弃用警告。
+
+`agy` 会用到两个 `--add-dir`——boss 和 worker 都传
 `~/.local/state/zag/<session>/prompts/<pane>/`，让 agy 把其中的 `GEMINI.md` 载入系统指令；worker 还会额外传
 主仓库的 `.git` common dir，让沙箱里的 linked worktree 能正常跑 `git` 且不暴露主工作区。`--settings` 只为本次会话
 放行这些目录的 `trustedWorkspaces`（不保存任何东西）；agy 当 boss 时还会加上 `permissions.allow` 放行

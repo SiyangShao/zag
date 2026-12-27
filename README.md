@@ -3,19 +3,24 @@
 **English** · [简体中文](README.zh-CN.md)
 
 A thin multi-agent workbench on [zellij](https://zellij.dev). In a git repo, run `zag`: you get a
-**boss** agent (Claude Code or Antigravity `agy`) that splits your task, dispatches **workers**
-(Claude Code or `agy`, each with the model and effort of a profile you configure) into their own git worktrees, reviews their changes, merges them into your
-working tree (uncommitted) and reports the final result.
+**boss** agent (Codex by default; Antigravity `agy` or Claude Code if you configure it) that splits
+your task, dispatches **workers** (same choice, each with the model and effort of a profile you
+configure) into their own git worktrees, reviews their changes, merges them into your working tree
+(uncommitted) and reports the final result.
 
 You only talk to the boss. If you care how each agent works, open your own zellij panes instead.
 
 ## Principles
 
 - **Native first.** Everything goes through zellij: panes, tabs, its agent status (OSC 7501),
-  and a zellij plugin. No hooks, no daemon, nothing written into any agent's config files.
+  and a zellij plugin. No hooks or daemon. zag leaves the agent's global defaults alone.
 - **Agents stay interactive.** Workers keep their context, so review feedback lands on an agent
   that remembers what it did.
 - **You own the commit.** zag never commits; merged work sits uncommitted in your checkout.
+  When you authorize a commit or amend, zag asks Codex to include `Co-authored-by: Codex <noreply@openai.com>` once.
+  Explicit user or repository attribution rules take precedence.
+  `zag merge` discards worker commit messages, so attribution follows the agent making the final commit.
+  Manual commits, agy and Claude keep their usual behavior.
 - **The boss can answer permission prompts for you.** Workers run in their CLI's auto permission
   mode; when one still stops at a prompt, the boss reads it and approves it once, denies it, or
   hands it to you (`approvals = "boss"`, the default), or leaves every prompt to you
@@ -26,13 +31,18 @@ You only talk to the boss. If you care how each agent works, open your own zelli
 ```
  tab zag:<repo>                 tab zag-workers:<repo> (background)
 ┌──────────────────┐            ┌──────────────────┐
-│ boss (claude)    │  zag new   │ worker a (claude)│  each in <repo>.wt/<name>
+│ boss (codex)     │  zag new   │ worker a (codex) │  each in <repo>.wt/<name>
 │                  │ ─────────▶ │ worker b (agy)   │  stacked panes
 └──────────────────┘            └──────────────────┘
           ▲                               │
           │   zag plugin (inside zellij)  │
           └──── watches every pane's status, types messages in when idle ──┘
 ```
+
+The default prompt asks the boss to start workers for independent tasks as soon as it identifies
+them. Several Codex workers can tackle hard problems while several `agy` Helium workers handle
+straightforward changes and tests. The boss assigns a stronger model to review each patch before
+merging. You can specify the team size, models and division of work, or ask the boss to work alone.
 
 - **worker → boss:** before ending each turn a worker writes `.zag-report.md` in its worktree
   (`done` or `ask` on the first line). When the plugin sees the worker stop, it tells the boss.
@@ -47,7 +57,7 @@ You only talk to the boss. If you care how each agent works, open your own zelli
 ## Install
 
 Needs zellij ≥ 0.46.1, Rust with the `wasm32-wasip1` target
-(Fedora: `dnf install rust-std-static-wasm32-wasip1`), and the agent CLIs (`claude`, optionally `agy`).
+(Fedora: `dnf install rust-std-static-wasm32-wasip1`), and the agent CLIs (`codex`, optionally `agy` and `claude`).
 
 ```sh
 ./build.sh          # builds the plugin, then installs zag into ~/.cargo/bin
@@ -55,6 +65,27 @@ Needs zellij ≥ 0.46.1, Rust with the `wasm32-wasip1` target
 
 The first time zag loads its plugin, zellij asks you to grant it permissions in a floating pane:
 read pane state, receive `zag` commands, and type into agent panes.
+
+### Environment variables
+
+`pass_env` lists variables to forward from the process launching each pane. A boss gets
+values from `zag`, a worker from `zag new`. The defaults are `PATH`, `EDITOR` and `VISUAL`.
+For example, to forward proxy settings, add this at the top of `~/.config/zag/config.toml`.
+
+```toml
+pass_env = ["PATH", "EDITOR", "VISUAL", "HTTPS_PROXY", "NO_PROXY"]
+```
+
+Later layers replace the list. Use `[]` to turn off optional forwarding. List exact names
+and keep credentials out of the file. `zag profiles` shows the effective list. Values travel
+through a one-shot local Unix socket and stay out of pane command lines.
+
+zag also carries over `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and
+`CODEX_HOME`. It keeps basic terminal, locale, desktop and SSH agent settings from the pane,
+sets `PWD` to the actual working directory, and drops parent agent session IDs and Git
+checkout overrides. This controls the agent's launch environment. Shell startup files can
+still set variables. Open a fresh pane with zag to apply changes. Reattaching leaves running
+processes unchanged.
 
 ## Commands
 
@@ -70,26 +101,40 @@ read pane state, receive `zag` commands, and type into agent panes.
 | `zag merge <name>` | apply a worker's change to your checkout, uncommitted |
 | `zag rm <name> [--force]` | close a worker, delete its worktree and branch |
 | `zag screen <name> [--full]` | print what an agent's pane shows now (`--full`: with scrollback) |
-| `zag approve <name> "<fragment>"` | approve a worker's confirmation prompt once (types `1`), only if the plugin sees it blocked, the screen shows a claude / agy prompt, and that prompt contains `<fragment>` |
+| `zag approve <name> "<fragment>"` | approve a worker's confirmation prompt once (types `1`), only if the plugin sees it blocked, the screen shows a codex / agy / claude prompt, and that prompt contains `<fragment>` |
 | `zag deny <name> ["<message>"]` | cancel a worker's confirmation prompt (Esc), then queue the message for it |
+
+If `zag ls` shows `paused`, the pane changed state after a paste. zag cancelled Enter
+and held back later messages. Inspect the input in that pane, clear or edit it as needed,
+and start a new turn manually to resume delivery.
 
 ## Configuration
 
-A **profile** names an agent CLI (`claude` or `agy`) and, optionally, a model, an effort, extra
+Start with [config.example.toml](config.example.toml) for a Codex and agy setup.
+Copy it to `~/.config/zag/config.toml` or `.zag/config.toml` in the main checkout.
+Run `zag profiles` to check the merged settings before launching a new pane.
+
+**Use zag in trusted checkouts.** Review any existing `.zag/config.toml` first.
+Project settings take precedence over user settings, including which environment variables
+to forward and which CLI arguments to use. Codex receives project trust for the launch.
+
+A **profile** names an agent CLI (`codex`, `agy` or `claude`) and, optionally, a model, an effort, extra
 launch arguments and a note for the boss on what to use it for. The boss starts with the `boss`
 profile; `zag new` uses `-p <profile>`, else the `worker` profile.
 
 ```toml
-boss = "opus"        # profile the boss runs with
-worker = "helium"    # profile for `zag new` without -p
+boss = "astra"       # profile the boss runs with
+worker = "astra"     # profile for `zag new` without -p
+agents = ["codex", "agy"]  # agent CLIs zag may start; add "claude" to enable it
+pass_env = ["PATH", "EDITOR", "VISUAL"]
 approvals = "boss"   # who answers workers' permission prompts: "boss" (may hand one to you) | "user"
 clone = "auto"       # CoW-clone gitignored entries into new worktrees: "auto" | "off"
 clone_exclude = [".env", ".env.*", "*.pem", "*.key", "*.tfstate", "*.tfstate.*"]
 
-[profiles.opus]
-agent = "claude"     # claude | agy
-model = "opus"       # optional: --model; left out, the CLI's own default
-effort = "high"      # optional: --effort; left out, the CLI's own default
+[profiles.astra]
+agent = "codex"      # codex | agy | claude
+model = "gpt-6.3-astra"  # optional: --model; left out, the CLI's own default
+effort = "high"      # optional: --effort (Codex uses a named profile); left out, the CLI's own default
 args = []            # optional: extra launch arguments, appended as they are
 use_for = "..."      # optional: shown to the boss
 ```
@@ -102,11 +147,21 @@ profile. On the command line, `--agent` / `--model` / `--effort` override single
 chosen profile; an `--agent` that changes the agent drops the profile's model, effort and args,
 and `--model ""` passes no `--model`.
 
-The built-in defaults run the boss on `opus` and workers on `helium`. The `claude` and `agy`
-profiles pass no model flags (your CLIs' own defaults); `opus` (claude) implements and reviews,
-`carbon` and `neon` (agy) brainstorm across files and verify, `helium` (agy) executes. By price:
-carbon > opus > neon > helium. zag does not check model
-or effort names. Models and efforts are set only by launch flags: `/model` and `/effort` inside a
+**`agents`** lists the agent CLIs zag may start; a later layer replaces it whole. A profile whose
+agent is not listed is disabled: `zag profiles` marks it, the boss is not told about it, and
+starting it is an error. Claude is disabled by default; to enable it, set
+`agents = ["codex", "agy", "claude"]`.
+If an older config selects `opus`, enable Claude or change the default to `astra`.
+An explicit `-p astra` overrides a disabled default.
+
+Both roles default to `astra` (Codex). Switching from another agent to Codex uses
+the model and effort of `astra` if it is still a Codex profile. Selecting the same agent
+keeps the chosen profile's settings. You can override either field on the command line.
+`carbon` (agy) evaluates designs and reviews changes, `neon` investigates and reproduces issues,
+and `helium` handles simple implementation and tests. In order of decreasing cost:
+carbon > neon > helium. `opus` (claude, disabled) implements and reviews. The `claude` (disabled)
+and `agy` profiles pass no model flags (your CLIs' own defaults). zag does not check model or
+effort names. Models and efforts are set only by launch flags: `/model` and `/effort` inside a
 session rewrite the CLI's global settings, which parallel agents would fight over.
 
 ### Worktree CoW cloning
@@ -144,6 +199,7 @@ worker's commits, not its uncommitted changes.
 
 ## Layout on disk
 
+- `$CODEX_HOME/zag-effort-<level>.config.toml` stores the selected Codex effort on demand.
 - `plugin/` — the zellij plugin (wasm); embedded in the `zag` binary and written to
   `~/.local/share/zag/zag-plugin.wasm` when used.
 - `~/.local/state/zag/<session>/panes/` — which pane is which agent, its profile, and each worker's
@@ -156,7 +212,25 @@ worker's commits, not its uncommitted changes.
   writes it and `.zag/.gitignore` (`*`), touching no file the repo already has. zag never creates
   `.zag/` otherwise.
 
-Agent flags zag passes besides the profile's: for `agy`, `--add-dir` is used in two ways—always
+Agent flags zag passes besides the profile's:
+
+By default, zag launches Codex with `--no-daemon` and `--approve-for-me` for automatic review with a
+workspace-write sandbox. It uses per-launch `-c` settings for developer instructions, project
+trust and the startup update check.
+
+For `effort = "high"`, zag selects `--profile zag-effort-high`. It creates
+`$CODEX_HOME/zag-effort-high.config.toml` on first use (default directory `~/.codex`), writing
+only `model_reasoning_effort`. Each effort has its own file. Codex may save UI preferences there.
+zag leaves existing files and the global `config.toml` untouched. A project config can override
+the effort in a Codex profile.
+
+If `args` already selects a Codex profile, zag leaves its permission policy in place
+and uses the legacy `-c` effort override when an effort is set.
+Custom permission arguments such as `args = ['-c', 'approvals_reviewer="user"']` also keep
+the legacy permission flags so the requested settings take effect. Codex may show a
+deprecation warning in these cases.
+
+For `agy`, `--add-dir` is used in two ways—always
 pointing at `~/.local/state/zag/<session>/prompts/<pane>/` so agy loads `GEMINI.md` into its system
 instructions, and for workers also pointing at the main repo's `.git` common dir so `git` works
 inside the linked-worktree sandbox without exposing the main checkout. `--settings` grants

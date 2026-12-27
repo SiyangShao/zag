@@ -981,6 +981,20 @@ mod tests {
     }
 
     #[test]
+    fn sample_config_resolves_with_the_builtin_profiles() {
+        let c = layers(&[include_str!("../config.example.toml")]).unwrap();
+        assert_eq!(
+            c.resolve(&c.boss, &Overrides::default()).unwrap().agent,
+            "codex"
+        );
+        let fast = c
+            .resolve(&c.worker, &ov(Some("helium"), None, None, None))
+            .unwrap();
+        assert_eq!(fast.agent, "agy");
+        assert_eq!(c.pass_env, ["PATH", "EDITOR", "VISUAL"]);
+    }
+
+    #[test]
     fn pass_env_layers() {
         assert_eq!(layers(&[]).unwrap().pass_env, ["PATH", "EDITOR", "VISUAL"]);
         let cfg = layers(&["pass_env = ['FOO']", "pass_env = ['PATH', 'MY_VAR2']"]).unwrap();
