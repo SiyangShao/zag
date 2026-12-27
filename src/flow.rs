@@ -1,6 +1,6 @@
 //! The workbench flows: open the boss tab, launch agents in panes, dispatch / diff / merge / remove workers.
 
-use crate::config::{Config, Profile};
+use crate::config::{Config, Profile, toml_str};
 use crate::store::Store;
 use crate::{env_wire, plugin, prompts, zellij};
 use anyhow::{Context, Result, bail};
@@ -226,6 +226,7 @@ pub fn up(no_focus: bool, profile: &Profile, pass_env: &[String]) -> Result<()> 
             .with_context(|| {
                 format!("both `boss` and `boss-{repo}` are open in this session (see `zag ls`)")
             })?;
+        profile.prepare_codex_effort()?;
         via_zag(&name, &boss_args, pass_env, |cmd| {
             zellij::new_tab_cmd(&session, &tab, &top_s, cmd, no_focus)
         })?;
@@ -244,6 +245,7 @@ pub fn up(no_focus: bool, profile: &Profile, pass_env: &[String]) -> Result<()> 
         })
         .unwrap_or(false);
     if !exists {
+        profile.prepare_codex_effort()?;
         // A detached server can defer a new tab until a client attaches. Start
         // the boss as the initial command so the handoff can finish before exec.
         via_zag("boss", &boss_args, pass_env, |cmd| {
@@ -368,6 +370,12 @@ pub fn run_agent(a: RunArgs) -> Result<()> {
             c.args(agy_boss_args(p, &cwd, &prompt_dir, &zag));
             c
         }
+        ("codex", _) => {
+            p.prepare_codex_effort()?;
+            let mut c = Command::new("codex");
+            c.args(codex_args(p, &cwd, &rules, a.prompt.as_deref()));
+            c
+        }
         (agent, role) => bail!("unsupported: {agent} as {role}"),
     };
     let err = cmd.exec();
@@ -443,6 +451,70 @@ fn agy_boss_args(p: &Profile, cwd: &str, prompt_dir: &str, zag_bin: &str) -> Vec
     args
 }
 
+/// Keep the sandbox and automatic reviewer overridable by existing profile args.
+/// --approve-for-me combines those settings and takes precedence over -c overrides.
+fn custom_codex_permissions(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        let key = arg
+            .strip_prefix("--config=")
+            .or_else(|| arg.strip_prefix("-c"))
+            .unwrap_or(arg);
+        matches!(
+            key.split(['=', '.']).next().unwrap().trim(),
+            "sandbox_mode"
+                | "approval_policy"
+                | "approvals_reviewer"
+                | "--sandbox"
+                | "--ask-for-approval"
+        ) || arg.starts_with("-s")
+            || arg.starts_with("-a")
+    })
+}
+
+/// The pane owns its Codex process. Rules, project trust and update checks are
+/// scoped to this launch so a background worker can start unattended.
+fn codex_args(p: &Profile, cwd: &str, rules: &str, prompt: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    if !p.args.iter().any(|a| a == "--no-daemon") {
+        args.push("--no-daemon".to_string());
+    }
+    let explicit_policy = p.has_codex_profile()
+        || p.args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--approve-for-me"
+                    | "--full-auto"
+                    | "--dangerously-bypass-approvals-and-sandbox"
+                    | "--yolo"
+            )
+        });
+    if !explicit_policy {
+        if custom_codex_permissions(&p.args) {
+            for setting in [
+                r#"sandbox_mode="workspace-write""#,
+                r#"approval_policy="on-request""#,
+                r#"approvals_reviewer="auto_review""#,
+            ] {
+                args.extend(["-c".into(), setting.into()]);
+            }
+        } else {
+            args.push("--approve-for-me".into());
+        }
+    }
+    for c in [
+        format!("developer_instructions={}", toml_str(rules)),
+        format!("projects={{{}={{trust_level=\"trusted\"}}}}", toml_str(cwd)),
+        "check_for_update_on_startup=false".to_string(),
+    ] {
+        args.extend(["-c".to_string(), c]);
+    }
+    args.extend(p.launch_args());
+    if let Some(prompt) = prompt {
+        args.extend(["--".to_string(), prompt.to_string()]);
+    }
+    args
+}
+
 /// Start a worker. Workers live in a background tab of their own, stacked; the first one opens it.
 pub fn new(
     store: &Store,
@@ -482,6 +554,7 @@ pub fn new(
     )?;
     let branch = format!("zag/{name}");
     let cfg = Config::load(&top)?;
+    profile.prepare_codex_effort()?;
     let profile_json = serde_json::to_string(profile)?;
     let sibling = store
         .panes()?
@@ -1906,6 +1979,81 @@ mod tests {
         );
         std::fs::remove_dir_all(&t).unwrap();
         r.git(&["branch", "-D", "zag/t"]);
+    }
+
+    #[test]
+    fn codex_launch_argv() {
+        let p = Profile {
+            name: "astra".into(),
+            agent: "codex".into(),
+            model: Some("gpt-6.3-astra".into()),
+            effort: Some("high".into()),
+            args: vec!["--search".into()],
+            ..Default::default()
+        };
+        let rules = "say \"hi\"\n\t规则 \\ end";
+        let argv = codex_args(&p, "/a \"b\"/w.1", rules, Some("--fix bug"));
+        assert_eq!(argv[..3], ["--no-daemon", "--approve-for-me", "-c"]);
+        // Both must read back as the TOML values codex is to see.
+        let t: toml::Table = toml::from_str(&argv[3]).unwrap();
+        assert_eq!(t["developer_instructions"].as_str(), Some(rules));
+        let t: toml::Table = toml::from_str(&argv[5]).unwrap();
+        assert_eq!(
+            t["projects"]["/a \"b\"/w.1"]["trust_level"].as_str(),
+            Some("trusted")
+        );
+        assert_eq!(
+            argv[6..],
+            [
+                "-c",
+                "check_for_update_on_startup=false",
+                "--model",
+                "gpt-6.3-astra",
+                "--profile",
+                "zag-effort-high",
+                "--search",
+                "--",
+                "--fix bug",
+            ]
+        );
+        // The boss: no prompt.
+        assert_eq!(
+            codex_args(&p, "/r", rules, None).last().unwrap(),
+            "--search"
+        );
+    }
+
+    #[test]
+    fn codex_custom_permissions_still_override_defaults() {
+        let mut p = Profile {
+            agent: "codex".into(),
+            args: vec!["-c".into(), "approvals_reviewer=\"user\"".into()],
+            ..Default::default()
+        };
+        let args = codex_args(&p, "/r", "", None);
+        assert!(!args.iter().any(|a| a == "--approve-for-me"));
+        assert!(args.ends_with(&p.args));
+        p.args = vec!["--approve-for-me".into()];
+        let args = codex_args(&p, "/r", "", None);
+        assert_eq!(args.iter().filter(|a| *a == "--approve-for-me").count(), 1);
+        for flag in [
+            "--profile=mine",
+            "--yolo",
+            "--dangerously-bypass-approvals-and-sandbox",
+        ] {
+            p.args = vec!["--no-daemon".into(), flag.into()];
+            let args = codex_args(&p, "/r", "", None);
+            assert_eq!(args.iter().filter(|a| *a == "--no-daemon").count(), 1);
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a == "--approve-for-me" || a.starts_with("sandbox_mode="))
+            );
+        }
+        assert!(custom_codex_permissions(&[
+            "-c".into(),
+            "approval_policy.reject.sandbox_approval=true".into()
+        ]));
     }
 
     #[test]

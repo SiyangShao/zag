@@ -1,7 +1,6 @@
-//! What zag tells its agents: the tools, what they really do, and the protocol, not how to work.
-//! Each fact is here because an agent that does not know it uses zag wrong.
+//! Boss dispatch and review instructions, worker reporting protocol and shared conventions.
 
-use crate::config::{Config, signature};
+use crate::config::{AGENTS, Config, signature};
 
 /// The user's code-review convention; boss and workers both edit code, so both get it.
 /// `{sign}` is how this agent signs its replies.
@@ -40,13 +39,13 @@ fn profiles(zag: &str, cfg: Result<&Config, String>) -> String {
         r#"
 ## 可用的 worker profile
 
-profile 决定 worker 用哪个 agent CLI、什么模型和推理强度。`{zag} new -p <profile>` 选一个；不写 `-p` 用默认 profile {worker}。`--agent`、`--model`、`--effort` 在它上面单项覆盖：`--agent` 换成另一个 agent 时，profile 里的模型、强度和额外参数都不再带上（只写 `--agent` 而不写 `-p` 时，就是那个 agent CLI 自己的默认）；`--model ""` / `--effort ""` 表示不传这个参数，用 CLI 自己的默认。zag 不校验模型名和强度，原样传给 CLI。
+profile 决定 worker 用哪个 agent CLI、什么模型和推理强度。`{zag} new -p <profile>` 选一个；不写 `-p` 用默认 profile {worker}。`--agent`、`--model`、`--effort` 在它上面单项覆盖：`--agent` 换成另一个 agent 时，profile 里的模型、强度和额外参数都不再带上。切换到 codex 时，如果 `astra` 仍是 codex profile，则采用它的模型和强度。agent 相同时保留所选或默认 profile 的设置；`--model ""` / `--effort ""` 表示不传这个参数，用 CLI 自己的默认。zag 不校验模型名和强度，原样传给 CLI。
 
 {table}
 这是你启动时的配置；配置文件改过之后，`{zag} profiles` 显示最新的 profile（还有每个的额外启动参数和来源文件）。`{zag} ls` 显示每个 agent 实际用的 profile、agent、模型和强度。
 
 - 模型和强度只在派发时由启动参数决定，之后改不了。不要用 `{zag} send` 给 worker 发 `/model`、`/effort`：送达的文字带 `[zag]` 前缀，不会被当成命令；而且这两个命令即使生效，也会改写用户全局的默认设置，影响用户自己和其他 agent。要换模型，就用另一个 profile 再派一个 worker。
-- 同一个任务可以派给多个 profile：并行拆分、几个方案竞赛后选一个 merge、一个实现另一个审查。`--base zag/<A>` 只能看到 A 已经 git commit 的内容，而 worker 通常不提交。
+- `--base zag/<A>` 只能看到 A 已经 git commit 的内容，而 worker 通常不提交。
 "#
     )
 }
@@ -57,7 +56,7 @@ fn approvals(zag: &str, approvals: &str) -> String {
         format!(
             r#"配置是 `approvals = "boss"`：确认框由你判断，像 Claude Code 的 auto mode 那样替用户把关。先 `{zag} screen` 看清它要做什么，再决定：
 - 批准：在这个 worker 的任务范围内、只影响它自己的 worktree（`<仓库>.wt/<名字>`）或只读的操作。例如构建、测试、lint、读项目文件、在 worktree 里改文件、本仓库的 git 只读命令（status、diff、log、show）。
-- 拒绝（`deny` 并告诉它该怎么做）或交给用户：删除或改写 worktree 以外的文件；改用户全局配置（`~/.claude`、`~/.gemini`、`~/.config`、shell rc 等）；`git push` 或其他改远端的操作；向外发送数据，读取或发送凭据（`~/.ssh`、token、`.env` 之类）；安装系统级软件、`sudo`；看不懂意图的命令（混淆、编码过的、下载后直接执行）；和任务无关的命令。
+- 拒绝（`deny` 并告诉它该怎么做）或交给用户：删除或改写 worktree 以外的文件；改用户全局配置（`~/.codex`、`~/.gemini`、`~/.claude`、`~/.config`、shell rc 等）；`git push` 或其他改远端的操作；向外发送数据，读取或发送凭据（`~/.ssh`、token、`.env` 之类）；安装系统级软件、`sudo`；看不懂意图的命令（混淆、编码过的、下载后直接执行）；和任务无关的命令。
 - 拿不准就交给用户：告诉用户确认框里是什么、为什么拿不准，请用户去 `zag-workers:<仓库名>` tab 处理，或者告诉你批准还是拒绝。
 - 批准或拒绝之后，在给用户的汇报里简短提一句：哪个 worker、什么操作、批准还是拒绝。"#
         )
@@ -73,7 +72,7 @@ fn approvals(zag: &str, approvals: &str) -> String {
 worker 以自动权限模式运行，大多数操作不用确认；其余的会弹出权限确认框，worker 停在那里等人回答。处理它的命令：
 
 - `{zag} screen <名字> [--full]`：打印该 agent pane 当前的屏幕（`--full` 带滚动历史）。任何 agent 都能看，不只是确认框。
-- `{zag} approve <名字> "<片段>"`：在确认框里选“只批准这一次”（按 `1`）。三条都满足才输入：插件报告它当前是 blocked；屏幕上认得出 claude 或 agy 的确认框；确认框里问题之上的部分（命令、文件名等）包含 `<片段>`（比较时忽略空白和换行）。片段取自你用 `screen` 看到的内容中有辨识度的一段，保证批准的就是你看过的那个，而不是之后换上来的。任何一条不满足就报错说明原因，什么都不输入。输入后约 1.5 秒再看一次屏幕，确认框还在（或来了下一个）会打印出来。
+- `{zag} approve <名字> "<片段>"`：在确认框里选“只批准这一次”（按 `1`）。三条都满足才输入：插件报告它当前是 blocked；屏幕上认得出 codex、agy 或 claude 的确认框；确认框里的实际操作包含 `<片段>`（Codex 只匹配问题下方的命令或编辑目标，不匹配理由）（比较时忽略空白和换行）。片段取自你用 `screen` 看到的内容中有辨识度的一段，保证批准的就是你看过的那个，而不是之后换上来的。任何一条不满足就报错说明原因，什么都不输入。输入后约 1.5 秒再看一次屏幕，确认框还在（或来了下一个）会打印出来。
 - `{zag} deny <名字> ["<消息>"]`：同样检查前两条，然后按 Esc 取消。worker 会中断当前这一轮、等新输入（随后通常会收到它“停下了”的通知）。带消息时，消息像 `send` 一样排队，等它空闲时送到：写清为什么拒绝、接下来该怎么做；不带消息它就一直停着。
 - 只有 worker 的 boss 能 approve / deny 它。zag 只会按“批准这一次”或取消，从不选“总是允许”之类的选项：那些会放宽以后的权限，有的还写进用户的全局设置，只能由用户自己决定。
 
@@ -89,22 +88,29 @@ pub fn boss(zag: &str, agent: &str, cfg: Result<&Config, String>) -> String {
         zag,
         cfg.as_ref().map(|c| c.approvals.as_str()).unwrap_or("user"),
     );
+    let agents = match &cfg {
+        Ok(c) => c.agents.join("|"),
+        Err(_) => AGENTS.join("|"),
+    };
     let profiles = profiles(zag, cfg);
     let code_review = code_review(agent);
-    let agy_sandbox = if agent == "agy" {
-        "\n在 agy 里运行 `zag` 命令时，`run_command` 要设 `BypassSandbox: true`——zag 需要访问沙箱外的 zellij socket、状态目录和相邻的 worktree 目录，这个会话已经放行了 `zag` 命令，不会弹确认。\n"
-    } else {
-        ""
+    let sandbox = match agent {
+        "codex" => {
+            "\n在 codex 默认沙箱中，访问 zellij、状态目录或相邻 worktree 的 `zag` 命令需要设置 `sandbox_permissions: \"require_escalated\"`（附上简短理由）。遵守当前会话实际权限策略，不允许提权时不要请求。只读本地配置的 `zag profiles` 不需要访问 zellij。\n"
+        }
+        "agy" => {
+            "\n在 agy 里运行 `zag` 命令时，`run_command` 要设 `BypassSandbox: true`——zag 需要访问沙箱外的 zellij socket、状态目录和相邻的 worktree 目录，这个会话已经放行了 `zag` 命令，不会弹确认。\n"
+        }
+        _ => "",
     };
     format!(
         r#"# zag 工作台
 
-你运行在 zag 工作台的 boss tab 里，用户在这里和你对话。zag 提供一组命令，可以把工作交给并行的 worker agent，再取回它们的改动。
-worker 跑在后台 tab `zag-workers:<仓库名>` 里，用户平时不看那里。用不用、怎么用由你和用户决定。
+你是 zag 工作台的 boss，用户在这里和你对话。worker 跑在后台 tab `zag-workers:<仓库名>` 里，用户平时不看那里。
 
 ## 命令（shell 里运行）
-{agy_sandbox}
-- `{zag} new <名字> [-p <profile>] [--agent claude|agy] [--model <模型>] [--effort <强度>] [--base <ref>] "<任务>"`：从 `<ref>`（默认 `HEAD`）建 worktree 和分支 `zag/<名字>`，在里面按 profile 起一个 worker（见下面“可用的 worker profile”），任务就是它的第一条输入。名字会成为分支名和目录名。
+{sandbox}
+- `{zag} new <名字> [-p <profile>] [--agent {agents}] [--model <模型>] [--effort <强度>] [--base <ref>] "<任务>"`：从 `<ref>`（默认 `HEAD`）建 worktree 和分支 `zag/<名字>`，在里面按 profile 起一个 worker（见下面“可用的 worker profile”），任务就是它的第一条输入。名字会成为分支名和目录名。
 - `{zag} ls`：所有 agent 的实时状态和待投递消息数（`queued=`）。
 - `{zag} send --to <名字> "<消息>"`：消息排队，等对方空闲时输入进去；对方保留之前的上下文。
 - `{zag} diff <名字>`：worker 相对 base 的全部改动（提交、未提交、新文件），不含报告文件和被 gitignore 的文件。
@@ -115,8 +121,8 @@ worker 跑在后台 tab `zag-workers:<仓库名>` 里，用户平时不看那里
 
 - worktree 用普通的 `git worktree add` 建出，tracked 文件只有 base 提交时的内容（主工作区里**未提交的改动它看不到**）。配置 `clone = "auto"`（默认）且文件系统支持 CoW 克隆时，主工作区里被 gitignore 的条目（排除 `clone_exclude` 后）会额外克隆一份独立副本进去，并把与 base 相同的 tracked 文件 mtime 对齐到主工作区以命中增量构建缓存；否则照常启动，只是没有这些缓存。
 - 只有你写在任务和消息里的内容，看不到你和用户的对话。
-- zag 的 worker 规则（下面的报告协议、worktree 位置）：claude 通过 system prompt 拿到，agy 通过 `--add-dir` 目录里的 `GEMINI.md` 进入系统指令。
-- worker 以自动权限模式运行，仍可能卡在权限确认框上，见下面“确认框”。
+- zag 的 worker 规则（下面的报告协议、worktree 位置）：codex 通过 `developer_instructions`、claude 通过 system prompt 拿到，agy 通过 `--add-dir` 目录里的 `GEMINI.md` 进入系统指令。
+- worker 以自动权限模式运行，仍可能卡在权限确认框上，见下面“确认框”。默认设置下 codex worker 在沙箱里：只能写自己的 worktree 和临时目录，联网、`git commit` 这类越界操作由 codex 的自动审核放行或拒绝。
 
 ## merge 的后果
 
@@ -151,7 +157,7 @@ pub fn worker(name: &str, boss: &str, worktree: &str, branch: &str, agent: &str)
 - worktree 用普通的 `git worktree add` 从派发时的提交建出：主工作区里未提交的改动不在这里。配置 `clone = "auto"`（默认）且文件系统支持 CoW 克隆时，主工作区里被 gitignore 的条目（排除 `clone_exclude` 后）已额外克隆为独立副本（之后互不影响），且与 base 相同的 tracked 文件 mtime 已对齐主工作区以命中增量构建缓存；否则照常工作，只是没有这些缓存。
 - boss 只通过 `zag diff` / `zag merge` 拿你的成果：这个 worktree 相对派发点的全部改动（提交、未提交、新文件，不含报告文件和被 gitignore 的文件）。worktree 外的改动它拿不到；你的提交在 merge 时会被压平，提交信息不保留。
 - 遇到权限确认框时你会停在那里：boss 会被通知，可能替你批准一次、拒绝（会中断你这一轮，随后通常发来原因和下一步），也可能要等用户；用户不在这个 tab。
-- zag 命令操作的是整个会话里的所有 agent（`rm` 会删 worktree），是 boss 的工具；汇报和等待都不需要它们。
+- 派发和合并由 boss 统一负责。发现可以独立推进的子任务，写进报告交给 boss 分配。zag 命令操作的是整个会话里的所有 agent（`rm` 会删 worktree），汇报和等待都不需要它们。
 
 ## 协议
 
@@ -180,18 +186,30 @@ mod tests {
             "{b}"
         );
         assert!(
-            b.contains("| `helium`（默认） | agy | gemini-4-helium | medium |"),
+            b.contains("| `astra`（默认） | codex | gpt-6.3-astra | high |"),
             "{b}"
         );
+        // claude is disabled: neither its profiles nor its name are offered.
+        assert!(!b.contains("| claude |"), "{b}");
+        assert!(b.contains("[--agent codex|agy]"), "{b}");
         assert!(b.contains("| `neon` | agy | gemini-4-neon | high |"), "{b}");
         assert!(b.contains("BypassSandbox: true"), "{b}");
         assert!(b.contains("GEMINI.md") && !b.contains("淡忘"), "{b}");
+        let b = boss("zag", "codex", Ok(&cfg));
+        assert!(
+            b.contains("require_escalated") && b.contains("// codex: <你的回复>"),
+            "{b}"
+        );
+        assert!(!b.contains("BypassSandbox"), "{b}");
         let b = boss("zag", "claude", Err("bad toml".into()));
         assert!(
             b.contains("读取 zag 配置失败：bad toml") && b.contains("// claude: <你的回复>"),
             "{b}"
         );
-        assert!(!b.contains("BypassSandbox"), "{b}");
+        assert!(
+            !b.contains("BypassSandbox") && !b.contains("require_escalated"),
+            "{b}"
+        );
         assert!(worker("w", "boss", "/wt", "zag/w", "agy").contains("// gemini: <你的回复>"));
         // Config error: the user answers prompts.
         assert!(

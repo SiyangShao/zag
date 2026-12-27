@@ -10,8 +10,13 @@
 #
 # zag does not check model or effort names; they are passed to the CLI as they are.
 
-boss = "opus"        # profile the boss runs with
-worker = "helium"    # profile for `zag new` without -p
+boss = "astra"       # profile the boss runs with
+worker = "astra"     # profile for `zag new` without -p
+
+# Agent CLIs zag may start: any of "codex", "agy", "claude". A profile whose agent is not listed is
+# disabled: the boss is not told about it, and starting it is refused. A later config layer
+# replaces this list whole. To enable claude: agents = ["codex", "agy", "claude"].
+agents = ["codex", "agy"]
 
 # Shell variables to forward to new bosses and workers. List exact names, never values.
 # A later layer replaces the list. Keep PATH and the editors when adding your own names.
@@ -45,12 +50,21 @@ clone = "auto"
 clone_exclude = [".env", ".env.*", "*.pem", "*.key", "*.tfstate", "*.tfstate.*"]
 
 # [profiles.NAME]
-# agent = "claude"   # claude | agy
-# model = "opus"     # optional: passed as --model; left out, the CLI's own default
-# effort = "high"    # optional: passed as --effort; left out, the CLI's own default
+# agent = "codex"    # codex | agy | claude
+# model = "..."      # optional: passed as --model; left out, the CLI's own default
+# effort = "high"    # optional: passed as --effort (Codex uses a zag-effort-<level> profile); left
+#                    # out, the CLI's own default
 # args = []          # optional: extra launch arguments, appended as they are
 # use_for = "..."    # optional: what the boss should use it for
 
+# Switching to Codex from another agent also uses this model and effort.
+[profiles.astra]
+agent = "codex"
+model = "gpt-6.3-astra"
+effort = "high"
+use_for = "复杂方案设计、关键实现、疑难调试和独立代码审查，可同时派多个分别负责不同难点"
+
+# Disabled unless `agents` lists "claude".
 [profiles.claude]
 agent = "claude"
 use_for = "用户 claude CLI 的默认模型和强度"
@@ -59,28 +73,27 @@ use_for = "用户 claude CLI 的默认模型和强度"
 agent = "agy"
 use_for = "用户 agy CLI 的默认模型和强度"
 
-# Price, high to low: carbon > opus > neon > helium.
-
+# Disabled unless `agents` lists "claude".
 [profiles.opus]
 agent = "claude"
 model = "opus"
 effort = "high"
-use_for = "实现和审查把关（价格第二高：carbon > opus > neon > helium）"
+use_for = "实现和独立审查"
 
 [profiles.carbon]
 agent = "agy"
 model = "gemini-4-carbon"
 effort = "high"
-use_for = "跨文件 brainstorm、方案/事实核实（最贵：carbon > opus > neon > helium）"
+use_for = "复杂方案推演、交叉审查（agy 里最贵：carbon > neon > helium）"
 
 [profiles.neon]
 agent = "agy"
 model = "gemini-4-neon"
 effort = "high"
-use_for = "跨文件 brainstorm、方案/事实核实（价格第三：carbon > opus > neon > helium）"
+use_for = "调研、复现、跨文件核实（价格居中：carbon > neon > helium）"
 
 [profiles.helium]
 agent = "agy"
 model = "gemini-4-helium"
 effort = "medium"
-use_for = "执行：按明确指令落地改动、批量/机械修改、并行小任务（最便宜）"
+use_for = "快速并行处理简单实现、测试和批量机械修改，完成后交给强模型复核（agy 里最便宜）"

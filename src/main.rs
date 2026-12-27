@@ -28,13 +28,13 @@ struct AgentOpts {
     /// Profile from the config (see `zag profiles`).
     #[arg(short = 'p', long)]
     profile: Option<String>,
-    /// Agent CLI; a different one than the profile's drops its model, effort and args.
-    #[arg(long, value_parser = ["claude", "agy"])]
+    /// Changing the agent drops profile arguments. Switching to Codex uses astra's model and effort.
+    #[arg(long, value_parser = config::AGENTS)]
     agent: Option<String>,
     /// Passed as --model, unchecked; "" passes none.
     #[arg(long)]
     model: Option<String>,
-    /// Passed as --effort, unchecked; "" passes none.
+    /// Effort level. Codex uses a dedicated profile or a -c override. "" omits it.
     #[arg(long)]
     effort: Option<String>,
 }

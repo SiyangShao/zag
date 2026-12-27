@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT: &str = include_str!("default-config.toml");
-pub const AGENTS: &[&str] = &["claude", "agy"];
+/// The agent CLIs zag knows how to start. Which of them it may start is `agents` in the config.
+pub const AGENTS: [&str; 3] = ["codex", "agy", "claude"];
+/// The profile that says which model codex runs, also when only `--agent codex` was asked for.
+const CODEX_PROFILE: &str = "astra";
 /// Who answers workers' confirmation prompts: the boss (it may also hand one to the user), or only
 /// the user.
 pub const APPROVALS: &[&str] = &["boss", "user"];
@@ -26,6 +29,7 @@ const BUILTIN: &str = "built-in";
 struct RawConfig {
     boss: Option<String>,
     worker: Option<String>,
+    agents: Option<Vec<String>>,
     pass_env: Option<Vec<String>>,
     approvals: Option<String>,
     clone: Option<String>,
@@ -82,31 +86,127 @@ impl Profile {
         s
     }
 
-    /// `--model M --effort E <args...>`, each only if set. Same flags for claude and agy.
+    pub fn has_codex_profile(&self) -> bool {
+        self.args
+            .iter()
+            .any(|a| a.starts_with("-p") || a == "--profile" || a.starts_with("--profile="))
+    }
+
+    /// Interactive Codex takes one named profile and has no --effort. Keep the legacy
+    /// override when the caller already selected a profile or the name isn't portable.
+    fn codex_effort_profile(&self) -> Option<String> {
+        let effort = self.effort.as_deref()?;
+        if self.agent != "codex"
+            || self.has_codex_profile()
+            || effort.is_empty()
+            || !effort
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        Some(format!("zag-effort-{effort}"))
+    }
+
+    pub fn prepare_codex_effort(&self) -> Result<()> {
+        if let Some(name) = self.codex_effort_profile() {
+            let home = std::env::var_os("CODEX_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+                .context("neither CODEX_HOME nor HOME is set")?;
+            let path = home.join(format!("{name}.config.toml"));
+            ensure_effort_file(&path, self.effort.as_deref().unwrap())
+                .with_context(|| format!("preparing {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// Model, effort and any additional profile arguments.
     pub fn launch_args(&self) -> Vec<String> {
         let mut v = vec![];
         if let Some(m) = &self.model {
             v.extend(["--model".to_string(), m.clone()]);
         }
         if let Some(e) = &self.effort {
-            v.extend(["--effort".to_string(), e.clone()]);
+            if let Some(name) = self.codex_effort_profile() {
+                v.extend(["--profile".to_string(), name]);
+            } else if self.agent == "codex" {
+                let e = toml_str(e);
+                v.extend(["-c".to_string(), format!("model_reasoning_effort={e}")]);
+            } else {
+                v.extend(["--effort".to_string(), e.clone()]);
+            }
         }
         v.extend(self.args.iter().cloned());
         v
     }
 }
 
+/// Publish a complete file atomically. Concurrent launches can share it, but a
+/// file with different settings must never be overwritten or silently loaded.
+fn ensure_effort_file(path: &Path, effort: &str) -> Result<()> {
+    use std::fs;
+    use std::io::{ErrorKind, Write};
+    let content = format!("model_reasoning_effort = {}\n", toml_str(effort));
+    if !path.try_exists()? {
+        let home = path.parent().unwrap();
+        fs::create_dir_all(home)?;
+        let (fd, tmp) = nix::unistd::mkstemp(&home.join(".zag-effort-XXXXXX"))?;
+        let result = fs::File::from(fd)
+            .write_all(content.as_bytes())
+            .and_then(|_| fs::hard_link(&tmp, path));
+        let _ = fs::remove_file(tmp);
+        match result {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if !path.symlink_metadata()?.is_file() {
+        bail!("expected a regular Codex profile file");
+    }
+    // Codex itself records UI state (e.g. screen_reader_detection_done) here.
+    let profile = fs::read_to_string(path)?
+        .parse::<toml::Table>()
+        .map_err(|_| anyhow::anyhow!("existing Codex profile is not valid TOML"))?;
+    if profile
+        .get("model_reasoning_effort")
+        .and_then(toml::Value::as_str)
+        != Some(effort)
+        || !profile
+            .keys()
+            .all(|key| matches!(key.as_str(), "model_reasoning_effort" | "tui" | "notice"))
+    {
+        bail!("existing Codex profile differs from zag's effort setting; leaving it unchanged");
+    }
+    Ok(())
+}
+
 /// How the CR-reply signature reads for an agent.
 pub fn signature(agent: &str) -> &'static str {
-    if agent == "agy" { "gemini" } else { "claude" }
+    match agent {
+        "agy" => "gemini",
+        "codex" => "codex",
+        _ => "claude",
+    }
+}
+
+/// `s` as a TOML string, for codex's `-c key=value`. JSON's escapes are all valid TOML ones.
+pub fn toml_str(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
 }
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub boss: String,
     pub worker: String,
+    /// The agent CLIs zag may start; profiles of any other are disabled.
+    pub agents: Vec<String>,
     /// Extra shell variables forwarded by name when launching a boss or worker.
     pub pass_env: Vec<String>,
+    /// The layer `agents` comes from.
+    agents_src: String,
     /// One of `APPROVALS`.
     pub approvals: String,
     /// One of `CLONE`.
@@ -198,7 +298,9 @@ impl Config {
         let mut c = Config {
             boss: String::new(),
             worker: String::new(),
+            agents: vec![],
             pass_env: vec![],
+            agents_src: String::new(),
             approvals: String::new(),
             clone: String::new(),
             clone_exclude: vec![],
@@ -219,6 +321,13 @@ impl Config {
             if let Some(w) = raw.worker {
                 c.worker = w;
                 worker_src = source.clone();
+            }
+            if let Some(a) = raw.agents {
+                for x in &a {
+                    check_agent(x, &format!("agents in {source}"))?;
+                }
+                c.agents = a;
+                c.agents_src = source.clone();
             }
             if let Some(names) = raw.pass_env {
                 for name in &names {
@@ -286,7 +395,7 @@ impl Config {
                 let agent = rp
                     .agent
                     .clone()
-                    .with_context(|| format!("{what}: no agent (claude or agy)"))?;
+                    .with_context(|| format!("{what}: no agent (one of: {})", AGENTS.join(", ")))?;
                 let p = Profile {
                     name: name.to_string(),
                     agent,
@@ -313,11 +422,51 @@ impl Config {
     }
 
     fn unknown(&self, name: &str) -> String {
-        let names: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
+        let names: Vec<&str> = self
+            .profiles
+            .values()
+            .filter(|p| self.enabled(&p.agent))
+            .map(|p| p.name.as_str())
+            .collect();
         format!(
             "no profile named {name:?} (available: {})",
             names.join(", ")
         )
+    }
+
+    pub fn enabled(&self, agent: &str) -> bool {
+        self.agents.iter().any(|a| a == agent)
+    }
+
+    fn check_enabled(&self, p: &Profile) -> Result<()> {
+        if !self.enabled(&p.agent) {
+            bail!(
+                "profile {:?} runs {}, which is disabled (agents = {:?} in {}); to enable it, add {:?} to `agents` in the config",
+                p.name,
+                p.agent,
+                self.agents,
+                self.agents_src,
+                p.agent
+            );
+        }
+        Ok(())
+    }
+
+    /// `agent` with nothing else: its CLI's own defaults. Except codex, whose own default may be an
+    /// older model than the one zag is meant to run: it gets the model and effort of the `astra`
+    /// profile.
+    fn bare(&self, name: &str, agent: &str) -> Profile {
+        let like = (agent == "codex")
+            .then(|| self.profiles.get(CODEX_PROFILE))
+            .flatten()
+            .filter(|p| p.agent == agent);
+        Profile {
+            name: name.to_string(),
+            agent: agent.to_string(),
+            model: like.and_then(|p| p.model.clone()),
+            effort: like.and_then(|p| p.effort.clone()),
+            ..Default::default()
+        }
     }
 
     pub fn get(&self, name: &str) -> Result<&Profile> {
@@ -334,11 +483,7 @@ impl Config {
             (Some(name), _) => self.get(name)?.clone(),
             (None, Some(agent)) if *agent != self.get(default)?.agent => {
                 // Only the agent was asked for: its CLI's own defaults, not another agent's model.
-                Profile {
-                    name: agent.clone(),
-                    agent: agent.clone(),
-                    ..Default::default()
-                }
+                self.bare(agent, agent)
             }
             (None, _) => self.get(default)?.clone(),
         };
@@ -348,10 +493,8 @@ impl Config {
         {
             // Model names and flags of one CLI mean nothing to another.
             p = Profile {
-                name: p.name,
-                agent: a.clone(),
                 sources: p.sources,
-                ..Default::default()
+                ..self.bare(&p.name, a)
             };
             changed = true;
         }
@@ -366,6 +509,7 @@ impl Config {
         if changed {
             p.sources.push("command line".into());
         }
+        self.check_enabled(&p)?;
         Ok(p)
     }
 
@@ -381,6 +525,10 @@ impl Config {
         out.push_str(&format!(
             "boss: {}    worker (default for `zag new`): {}\n",
             self.boss, self.worker
+        ));
+        out.push_str(&format!(
+            "agents (CLIs zag may start): {}\n",
+            self.agents.join(", ")
         ));
         out.push_str(&format!("pass_env: {:?}\n", self.pass_env));
         out.push_str(&format!(
@@ -405,7 +553,9 @@ impl Config {
             if p.name == self.worker {
                 marks.push("worker");
             }
-            let marks = if marks.is_empty() {
+            let marks = if !self.enabled(&p.agent) {
+                format!("  [disabled: {} not in agents]", p.agent)
+            } else if marks.is_empty() {
                 String::new()
             } else {
                 format!("  [default {}]", marks.join(", "))
@@ -428,11 +578,11 @@ impl Config {
         out
     }
 
-    /// The profile table for the boss prompt (markdown).
+    /// The profile table for the boss prompt (markdown): only what it can start.
     pub fn worker_table(&self) -> String {
         let mut out =
             String::from("| profile | agent | model | effort | 用途 |\n|---|---|---|---|---|\n");
-        for p in self.profiles.values() {
+        for p in self.profiles.values().filter(|p| self.enabled(&p.agent)) {
             let name = if p.name == self.worker {
                 format!("`{}`（默认）", p.name)
             } else {
@@ -579,6 +729,9 @@ mod tests {
         Config::from_layers(&l)
     }
 
+    /// A layer that enables every agent, claude included.
+    const ALL: &str = "agents = [\"codex\", \"agy\", \"claude\"]\n";
+
     fn ov(
         profile: Option<&str>,
         agent: Option<&str>,
@@ -595,9 +748,62 @@ mod tests {
     }
 
     #[test]
+    fn codex_effort_files_are_shared_without_overwriting_other_settings() {
+        let dir = nix::unistd::mkdtemp("/tmp/zag-effort-test-XXXXXX").unwrap();
+        let path = dir.join("zag-effort-high.config.toml");
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| ensure_effort_file(&path, "high").unwrap());
+            }
+        });
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "model_reasoning_effort = \"high\"\n"
+        );
+        let updated =
+            "model_reasoning_effort = 'high'\n[tui]\nscreen_reader_detection_done = true\n";
+        std::fs::write(&path, updated).unwrap();
+        ensure_effort_file(&path, "high").unwrap();
+        assert!(ensure_effort_file(&path, "low").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+        std::fs::write(&path, "model = 'mine'").unwrap();
+        assert!(ensure_effort_file(&path, "high").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "model = 'mine'");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_effort_respects_user_profile_and_cannot_escape_home() {
+        let mut p = Profile {
+            agent: "codex".into(),
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        assert_eq!(p.launch_args(), ["--profile", "zag-effort-low"]);
+        p.args = vec!["--profile=mine".into()];
+        assert_eq!(
+            p.launch_args(),
+            ["-c", "model_reasoning_effort=\"low\"", "--profile=mine"]
+        );
+        p.args.clear();
+        p.effort = Some("../../elsewhere".into());
+        assert!(p.codex_effort_profile().is_none());
+        p.effort = None;
+        assert!(p.launch_args().is_empty());
+    }
+
+    #[test]
     fn builtin_defaults() {
         let c = layers(&[]).unwrap();
-        assert_eq!((c.boss.as_str(), c.worker.as_str()), ("opus", "helium"));
+        assert_eq!((c.boss.as_str(), c.worker.as_str()), ("astra", "astra"));
+        assert_eq!(c.agents, ["codex", "agy"]);
+        let astra = c.get("astra").unwrap();
+        assert_eq!(astra.label(), "astra(codex gpt-6.3-astra/high)");
+        assert_eq!(
+            astra.launch_args(),
+            ["--model", "gpt-6.3-astra", "--profile", "zag-effort-high"]
+        );
         assert_eq!(c.approvals, "boss");
         assert_eq!(c.clone, "auto");
         let claude = c.get("claude").unwrap();
@@ -613,7 +819,7 @@ mod tests {
             ["--model", "gemini-4-neon", "--effort", "high"]
         );
         assert_eq!(neon.sources, [BUILTIN]);
-        for n in ["claude", "agy", "opus", "carbon", "neon", "helium"] {
+        for n in ["astra", "claude", "agy", "opus", "carbon", "neon", "helium"] {
             assert!(c.get(n).unwrap().use_for.is_some(), "{n}");
         }
     }
@@ -662,20 +868,22 @@ mod tests {
 
     #[test]
     fn boss_worker_and_validation() {
-        let c = layers(&["boss = \"opus\"", "worker = \"neon\""]).unwrap();
+        let c = layers(&[ALL, "boss = \"opus\"", "worker = \"neon\""]).unwrap();
         assert_eq!((c.boss.as_str(), c.worker.as_str()), ("opus", "neon"));
 
         let e = layers(&["worker = \"nope\""]).unwrap_err().to_string();
         assert!(
-            e.contains("nope") && e.contains("layer0") && e.contains("available: agy, carbon"),
+            e.contains("nope")
+                && e.contains("layer0")
+                && e.contains("available: agy, astra, carbon"),
             "{e}"
         );
         let e = format!(
             "{:#}",
-            layers(&["[profiles.x]\nagent = \"codex\"\n"]).unwrap_err()
+            layers(&["[profiles.x]\nagent = \"cursor\"\n"]).unwrap_err()
         );
         assert!(
-            e.contains("codex") && e.contains("[profiles.x] in layer0"),
+            e.contains("cursor") && e.contains("[profiles.x] in layer0"),
             "{e}"
         );
         let e = format!(
@@ -693,10 +901,46 @@ mod tests {
     }
 
     #[test]
+    fn disabled_agents() {
+        let c = layers(&[]).unwrap();
+        // Known, shown by `zag profiles` as disabled, not offered to the boss, refused.
+        assert!(c.describe().contains("[disabled: claude not in agents]"));
+        assert!(!c.worker_table().contains("claude"));
+        for o in [
+            ov(Some("opus"), None, None, None),
+            ov(None, Some("claude"), None, None),
+            ov(Some("neon"), Some("claude"), None, None),
+        ] {
+            let e = c.resolve(&c.worker, &o).unwrap_err().to_string();
+            assert!(e.contains("claude, which is disabled"), "{e}");
+        }
+        // Old configs may still select opus. Keep profiles and overrides usable.
+        let old = layers(&["boss = \"opus\""]).unwrap();
+        assert!(old.describe().contains("[disabled: claude"));
+        assert!(old.resolve(&old.boss, &Overrides::default()).is_err());
+        assert!(
+            old.resolve(&old.boss, &ov(Some("astra"), None, None, None))
+                .is_ok()
+        );
+        // Enabled by a later layer, which replaces the list whole.
+        let c = layers(&[ALL, "boss = \"opus\""]).unwrap();
+        assert!(c.worker_table().contains("| `opus` | claude |"));
+        assert!(!c.describe().contains("[disabled"));
+        assert!(c.resolve(&c.boss, &ov(None, None, None, None)).is_ok());
+        let agy = layers(&["agents = [\"agy\"]"]).unwrap();
+        assert!(agy.resolve(&agy.boss, &Overrides::default()).is_err());
+        let e = format!("{:#}", layers(&["agents = [\"cursor\"]"]).unwrap_err());
+        assert!(
+            e.contains("cursor") && e.contains("agents in layer0"),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn approvals() {
         assert_eq!(layers(&["approvals = \"user\""]).unwrap().approvals, "user");
         assert_eq!(
-            layers(&["approvals = \"user\"", "boss = \"opus\""])
+            layers(&["approvals = \"user\"", "boss = \"neon\""])
                 .unwrap()
                 .approvals,
             "user"
@@ -718,7 +962,7 @@ mod tests {
     fn clone() {
         assert_eq!(layers(&["clone = \"off\""]).unwrap().clone, "off");
         assert_eq!(
-            layers(&["clone = \"off\"", "boss = \"opus\""])
+            layers(&["clone = \"off\"", "boss = \"neon\""])
                 .unwrap()
                 .clone,
             "off"
@@ -775,7 +1019,7 @@ mod tests {
         let c = layers(&[
             "clone_exclude = [\"a\"]",
             "clone_exclude = []",
-            "boss = \"opus\"",
+            "boss = \"neon\"",
         ])
         .unwrap();
         assert!(c.clone_exclude.is_empty());
@@ -889,14 +1133,14 @@ mod tests {
         assert!(e.contains("nope") && e.contains("helium"), "{e}");
         // No flags: the default.
         assert_eq!(
-            c.resolve("opus", &ov(None, None, None, None)).unwrap(),
-            *c.get("opus").unwrap()
+            c.resolve("neon", &ov(None, None, None, None)).unwrap(),
+            *c.get("neon").unwrap()
         );
     }
 
     #[test]
     fn resolve_agent_only() {
-        let c = layers(&["worker = \"opus\""]).unwrap();
+        let c = layers(&[ALL, "worker = \"opus\""]).unwrap();
         // Another agent than the default worker's: that agent with nothing else.
         let p = c
             .resolve(&c.worker, &ov(None, Some("agy"), None, None))
@@ -912,14 +1156,24 @@ mod tests {
             .unwrap();
         assert_eq!(p, *c.get("opus").unwrap());
         assert!(
-            c.resolve(&c.worker, &ov(None, Some("codex"), None, None))
+            c.resolve(&c.worker, &ov(None, Some("cursor"), None, None))
                 .is_err()
         );
+        // codex: the astra profile's model, never whatever the user's codex defaults to.
+        for profile in [None, Some("neon")] {
+            let p = c
+                .resolve(&c.worker, &ov(profile, Some("codex"), None, None))
+                .unwrap();
+            assert_eq!(
+                (p.agent.as_str(), p.model.as_deref(), p.effort.as_deref()),
+                ("codex", Some("gpt-6.3-astra"), Some("high"))
+            );
+        }
     }
 
     #[test]
     fn resolve_single_overrides() {
-        let c = layers(&["[profiles.neon]\nargs = [\"--x\"]\n"]).unwrap();
+        let c = layers(&[ALL, "[profiles.neon]\nargs = [\"--x\"]\n"]).unwrap();
         // --agent that changes a -p profile's agent drops its model, effort and args.
         let p = c
             .resolve(&c.worker, &ov(Some("neon"), Some("claude"), None, None))
