@@ -246,10 +246,12 @@ workspace-write sandbox. It uses per-launch `-c` settings for developer instruct
 trust and the startup update check.
 
 For `effort = "high"`, zag selects `--profile zag-effort-high`. It creates
-`$CODEX_HOME/zag-effort-high.config.toml` on first use (default directory `~/.codex`), writing
-only `model_reasoning_effort`. Each effort has its own file. Codex may save UI preferences there.
-zag leaves existing files and the global `config.toml` untouched. A project config can override
-the effort in a Codex profile.
+`$CODEX_HOME/zag-effort-high.config.toml` on first use (default directory `~/.codex`).
+Each effort has its own file. If Codex saves a model or a different effort there, zag atomically
+replaces the file on the next launch, restoring `model_reasoning_effort = "high"`, removing
+`model` and keeping `tui` and `notice` settings. If the file contains other top-level settings,
+zag reports an error and leaves it untouched. zag never edits the global `config.toml`.
+A project config can override the effort in a Codex profile.
 
 If `args` already selects a Codex profile, zag leaves its permission policy in place
 and uses the legacy `-c` effort override when an effort is set.

@@ -143,21 +143,38 @@ impl Profile {
     }
 }
 
-/// Publish a complete file atomically. Concurrent launches can share it, but a
-/// file with different settings must never be overwritten or silently loaded.
+/// Publish only complete profiles. On first use, let a concurrent creator win
+/// and check its file before deciding whether to replace it.
+fn write_effort_file(path: &Path, content: &str, replace: bool) -> std::io::Result<()> {
+    use std::fs;
+    use std::io::Write;
+
+    let (fd, tmp) = nix::unistd::mkstemp(&path.with_file_name(".zag-effort-XXXXXX"))?;
+    let result = fs::File::from(fd)
+        .write_all(content.as_bytes())
+        .and_then(|_| {
+            if replace {
+                fs::rename(&tmp, path)
+            } else {
+                fs::hard_link(&tmp, path)
+            }
+        });
+    if !replace || result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+/// Codex can save the interactive model and effort in the active profile.
+/// Restore zag's effort and let --model (or the user's default) pick the model.
 fn ensure_effort_file(path: &Path, effort: &str) -> Result<()> {
     use std::fs;
-    use std::io::{ErrorKind, Write};
-    let content = format!("model_reasoning_effort = {}\n", toml_str(effort));
+    use std::io::ErrorKind;
+
     if !path.try_exists()? {
-        let home = path.parent().unwrap();
-        fs::create_dir_all(home)?;
-        let (fd, tmp) = nix::unistd::mkstemp(&home.join(".zag-effort-XXXXXX"))?;
-        let result = fs::File::from(fd)
-            .write_all(content.as_bytes())
-            .and_then(|_| fs::hard_link(&tmp, path));
-        let _ = fs::remove_file(tmp);
-        match result {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let content = format!("model_reasoning_effort = {}\n", toml_str(effort));
+        match write_effort_file(path, &content, false) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
@@ -166,20 +183,28 @@ fn ensure_effort_file(path: &Path, effort: &str) -> Result<()> {
     if !path.symlink_metadata()?.is_file() {
         bail!("expected a regular Codex profile file");
     }
-    // Codex itself records UI state (e.g. screen_reader_detection_done) here.
-    let profile = fs::read_to_string(path)?
+    let mut profile = fs::read_to_string(path)?
         .parse::<toml::Table>()
         .map_err(|_| anyhow::anyhow!("existing Codex profile is not valid TOML"))?;
-    if profile
+    let saved = profile
         .get("model_reasoning_effort")
         .and_then(toml::Value::as_str)
-        != Some(effort)
-        || !profile
-            .keys()
-            .all(|key| matches!(key.as_str(), "model_reasoning_effort" | "tui" | "notice"))
-    {
-        bail!("existing Codex profile differs from zag's effort setting; leaving it unchanged");
+        .context("expected a string model_reasoning_effort in the existing Codex profile")?;
+    for (key, value) in &profile {
+        match key.as_str() {
+            "model" if value.is_str() => {}
+            "model_reasoning_effort" | "tui" | "notice" => {}
+            _ => {
+                bail!("refusing to replace a Codex effort profile with unexpected setting {key:?}")
+            }
+        }
     }
+    if saved == effort && !profile.contains_key("model") {
+        return Ok(());
+    }
+    profile.remove("model");
+    profile.insert("model_reasoning_effort".into(), effort.into());
+    write_effort_file(path, &toml::to_string(&profile)?, true)?;
     Ok(())
 }
 
@@ -738,29 +763,78 @@ mod tests {
     }
 
     #[test]
-    fn codex_effort_files_are_shared_without_overwriting_other_settings() {
+    fn codex_effort_files_are_shared_and_repair_saved_model_choices() {
+        use std::fs;
+
         let dir = nix::unistd::mkdtemp("/tmp/zag-effort-test-XXXXXX").unwrap();
         let path = dir.join("zag-effort-high.config.toml");
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                s.spawn(|| ensure_effort_file(&path, "high").unwrap());
-            }
-        });
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "model_reasoning_effort = \"high\"\n"
-        );
-        let updated =
-            "model_reasoning_effort = 'high'\n[tui]\nscreen_reader_detection_done = true\n";
-        std::fs::write(&path, updated).unwrap();
+        let launch = || {
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| ensure_effort_file(&path, "high").unwrap());
+                }
+            });
+        };
+        let expected = "model_reasoning_effort = \"high\"\n";
+        launch();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        let saved = "model_reasoning_effort = \"persistent\"\nmodel = \"gpt-6.3-astra\"\n";
+        fs::write(&path, saved).unwrap();
+        let old = dir.join("old");
+        fs::hard_link(&path, &old).unwrap();
+        launch();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(fs::read_to_string(&old).unwrap(), saved);
+
+        let updated = "model_reasoning_effort = 'high'\n\
+                       [tui]\nscreen_reader_detection_done = true\n\
+                       [notice]\nhide = true\n";
+        fs::write(&path, updated).unwrap();
         ensure_effort_file(&path, "high").unwrap();
-        assert!(ensure_effort_file(&path, "low").is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
-        std::fs::write(&path, "model = 'mine'").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), updated);
+        for changed in [
+            updated.replace("high", "low"),
+            format!("model = 'mine'\n{updated}"),
+        ] {
+            fs::write(&path, changed).unwrap();
+            ensure_effort_file(&path, "high").unwrap();
+            assert_eq!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .parse::<toml::Table>()
+                    .unwrap(),
+                updated.parse::<toml::Table>().unwrap()
+            );
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn codex_effort_rejects_unrelated_files_and_symlinks() {
+        use std::fs;
+
+        let dir = nix::unistd::mkdtemp("/tmp/zag-effort-test-XXXXXX").unwrap();
+        let path = dir.join("zag-effort-high.config.toml");
+        for content in [
+            "model = 'mine'",
+            "model_reasoning_effort = 'low'\nsandbox_mode = 'read-only'",
+            "model_reasoning_effort = 'low'\n[model]\nname = 'mine'",
+            "model_reasoning_effort = [",
+        ] {
+            fs::write(&path, content).unwrap();
+            assert!(ensure_effort_file(&path, "high").is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        }
+        fs::remove_file(&path).unwrap();
+        let global = dir.join("config.toml");
+        let content = "model_reasoning_effort = 'low'";
+        fs::write(&global, content).unwrap();
+        std::os::unix::fs::symlink(&global, &path).unwrap();
         assert!(ensure_effort_file(&path, "high").is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "model = 'mine'");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(global).unwrap(), content);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

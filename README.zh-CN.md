@@ -195,9 +195,11 @@ zag 另外保留调用方的 `HOME`、`XDG_CONFIG_HOME`、`XDG_STATE_HOME`、`XD
 zag 的规则、工作目录信任和关闭启动更新检查通过 `-c` 传入，只对本次启动生效。
 
 设置 `effort = "high"` 时，zag 使用 `--profile zag-effort-high`，首次启动时在
-`$CODEX_HOME`（默认 `~/.codex`）下创建 `zag-effort-high.config.toml`，只写入
-`model_reasoning_effort`。每种强度共用一个文件。Codex 自己可能往里面保存界面设置。
-zag 不覆盖已有文件，也不修改全局 `config.toml`。项目级 Codex 配置可以覆盖 profile 的强度。
+`$CODEX_HOME`（默认 `~/.codex`）下创建 `zag-effort-high.config.toml`。每种强度共用一个专用文件。
+如果 Codex 把模型或其他强度写回这个文件，zag 下次启动时会原子替换它，将
+`model_reasoning_effort` 恢复为 `"high"`，移除 `model`，保留 `tui` 和 `notice` 设置。
+遇到其他顶层设置时，zag 会报错并保留原文件。zag 不修改全局 `config.toml`。
+项目级 Codex 配置可以覆盖 profile 的强度。
 
 如果 `args` 已经指定 Codex profile，zag 会保留其权限策略，设置强度时沿用 `-c`。如果指定了自定义权限参数，
 例如 `args = ['-c', 'approvals_reviewer="user"']`，zag 也会保留旧的权限参数，以便自定义设置生效。
